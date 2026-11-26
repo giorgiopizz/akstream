@@ -191,9 +191,14 @@ Available on columns:
 * row-local numpy functions: `np.where`, `np.clip`, `np.select`, `np.isnan`, `np.maximum`, `np.minimum`, `np.stack`
   (`axis=1`), `np.digitize`, `np.interp`, `np.full_like`, ...;
 * every awkward function, lazily: `aks.sum(x, axis=1)`, `aks.num`, `aks.argsort`, `aks.local_index`, `aks.pad_none`,
-  `aks.fill_none`, `aks.firsts`, `aks.where`, `aks.combinations`, ...;
+  `aks.fill_none`, `aks.firsts`, `aks.where`, `aks.combinations`, ...; plain `ak.sum(x, axis=1)`, `ak.zip(...)`, ...
+  given lazy columns are the same lazy calls (awkward's `__awkward_function__` dispatch), so awkward code runs as it is;
+* records with a behavior: `ak.zip({...}, with_name="Momentum4D")` (or `aks.zip`, or `vector.zip`) is a lazy column
+  of scikit-hep vector records: their properties (`v.mass`, `v.px`, `v.rapidity`), methods (`v.deltaR(w)`,
+  `v.boost_p4(w)`), `v1 + v2`, `v[v.pt > 30]` and `ak.combinations(v, 2)` are lazy too (vector is registered in the
+  worker processes); akstream's own `aks.p4` (below) is faster and follows ROOT's arithmetic;
 * `e.astype(np.float32)`, indexing `e[:, 0]`, `e[:, ::-1]`, `e[mask]`, attribute access on records / 4-vectors
-  (`e.mass`), `e["field"]` on dict-valued columns.
+  (`e.mass`) and method calls (`e.deltaR(f)`), `e["field"]` on dict-valued columns.
 
 **Expression strings** (in `define`, `filter`, `eval`, `hist`, weights, `vary`) accept Python or C++ syntax:
 `&&`, `||`, `!`, `true` / `false`, `std::abs(x)`, and the conditional `c ? a : b` (nested, inside brackets and

@@ -35,7 +35,7 @@ Issues = "https://gh.hhj520.top/giorgiopizz/akstream/issues"
 [project.optional-dependencies]
 onnx = ["onnxruntime"]
 parquet = ["pyarrow"]
-test = ["pytest", "pandas", "pyarrow"]
+test = ["pytest", "pandas", "pyarrow", "vector"]
 
 [tool.setuptools]
 packages = ["akstream"]

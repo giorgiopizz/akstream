@@ -254,11 +254,33 @@ def onnx(path, inputs, input_name=None, output=0, threads=1, transform=None):
     return apply(model, *inputs, name=f"onnx:{path.rsplit('/', 1)[-1]}")
 
 
-def zip(fields, counts=None):  # noqa: A001 (mirrors ak.zip)
-    """lazy ak.zip of columns: a Collection whose fields stay separate until a record is really needed."""
-    if all(isinstance(v, Expr) for v in fields.values()):
+def zip(fields, counts=None, **kwargs):  # noqa: A001 (mirrors ak.zip)
+    """lazy ak.zip of columns: a Collection whose fields stay separate until a record is really needed. With ak.zip's
+    options (with_name="Momentum4D", behavior=..., depth_limit=...): the lazy ak.zip, a column of records with that
+    behavior (scikit-hep vector's methods and properties work on it: v.mass, v.deltaR(w), v1 + v2)."""
+    if not kwargs and isinstance(fields, dict) and all(isinstance(v, Expr) for v in fields.values()):
         return zip_record(fields, counts)
-    return call(_ak.zip, fields, _name="zip")
+    if counts is not None:
+        raise TypeError("aks.zip(counts=...) only for a plain zip of columns (no ak.zip options)")
+    return call(_zip, fields, _name="zip", **kwargs)
+
+
+def _zip(fields, **kwargs):
+    _ensure_behavior(kwargs.get("with_name"))
+    return _ak.zip(fields, **kwargs)
+
+
+def _ensure_behavior(with_name):
+    """scikit-hep vector's awkward behaviors, registered in this process when a record name is one of them (worker
+    processes start without the parent's vector.register_awkward())."""
+    if with_name is None or with_name in _ak.behavior:
+        return
+    if with_name.startswith(("Momentum", "Vector")):
+        try:
+            import vector
+        except ImportError:
+            return
+        vector.register_awkward()
 
 
 _wrapped = {}

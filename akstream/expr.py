@@ -167,6 +167,18 @@ class Expr:
             raise AttributeError(name)
         return call(getattr, self, name, _name=f".{name}")
 
+    def __call__(self, *args, **kwargs):
+        """a method of the values, lazily: v.deltaR(w) on a column of vector records."""
+        node = self.node
+        if not (isinstance(node, Call) and node.fn is getattr):
+            raise TypeError("a lazy column is not callable (only its methods are: v.deltaR(w))")
+        obj, name = node.args
+        return call(_method, obj, name, *args, _name=f".{name}()", **kwargs)
+
+    def __awkward_function__(self, func, array_likes, args, kwargs):
+        """ak.<function>(...) given lazy columns: the lazy version (as aks.<function>)."""
+        return _awkward_function(func, args, kwargs)
+
     def astype(self, dtype):
         return call(_astype, self, np.dtype(dtype).str, _name="astype")
 
@@ -191,6 +203,18 @@ def _selected_counts(key):
     if flat.layout.is_numpy and flat.layout.dtype == np.bool_:
         return np.asarray(ak.sum(key, axis=1))
     return np.asarray(ak.num(key, axis=1))
+
+
+def _method(obj, name, *args, **kwargs):
+    return getattr(obj, name)(*args, **kwargs)
+
+
+def _awkward_function(func, args, kwargs):
+    import akstream
+    name = func.__name__
+    if name == "fields" and len(args) == 1 and isinstance(args[0], Collection):
+        return args[0].fields
+    return getattr(akstream, name)(*args, **kwargs)
 
 
 def _astype(x, dtype):
@@ -247,6 +271,10 @@ class Collection:
         if name.startswith("_"):
             raise AttributeError(name)
         return self.field(name)
+
+    def __awkward_function__(self, func, array_likes, args, kwargs):
+        """ak.<function>(...) given a collection: the lazy version (as aks.<function>)."""
+        return _awkward_function(func, args, kwargs)
 
     @property
     def p4(self):

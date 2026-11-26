@@ -375,11 +375,23 @@ def _check_variation(plan, chunk, ctx, v, opts, hists, states):
 _WORKER_PLAN = None
 
 
-def _init_worker(payload):
-    """worker process start (spawn): the plan arrives pickled with cloudpickle (lambdas and closures included)."""
+def _init_worker(payload, behaviors=()):
+    """worker process start (spawn): the plan arrives pickled with cloudpickle (lambdas and closures included); the
+    awkward behaviors registered in the parent (scikit-hep vector's) are registered here too, for the records that
+    user functions build."""
     global _WORKER_PLAN
     import cloudpickle
+    if "vector" in behaviors:
+        import vector
+        vector.register_awkward()
     _WORKER_PLAN = cloudpickle.loads(payload)
+
+
+def _parent_behaviors():
+    import sys
+    import awkward as ak
+    vec = sys.modules.get("vector")
+    return ("vector",) if vec is not None and "Momentum4D" in ak.behavior else ()
 
 
 def _worker(args):
@@ -603,7 +615,7 @@ def compute(*results, workers=1, validate=0, exact=False, dense_fraction=0.25, c
         payload = cloudpickle.dumps(plan)
         # spawn, not fork: forking a process that already runs threads (BLAS, onnxruntime, uproot) can deadlock
         with ProcessPoolExecutor(min(workers, len(tasks)), mp_context=mp.get_context("spawn"),
-                                 initializer=_init_worker, initargs=(payload,)) as pool:
+                                 initializer=_init_worker, initargs=(payload, _parent_behaviors())) as pool:
             outs = list(pool.map(_worker, tasks))
         states, stats = None, defaultdict(float)
         stats["failed"] = []
