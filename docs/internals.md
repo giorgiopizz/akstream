@@ -16,7 +16,7 @@ About 5,600 lines: 13 Python modules and one C++ file. Reading order for someone
 | `engine.py` | 382 | `compute()`: the plan (affected nodes per variation, batches of variations, what can be freed), the chunk loop, workers, `aks.varied`, validation |
 | **evaluation** | | |
 | `execute.py` | 649 | `ChunkContext` (nominal values of a chunk, row indices of each space, freeing), the per-node delta engine (`engine="delta"`, `exact=True`), `_apply` (calls the node function, with the jagged fast paths) |
-| `fused.py` | 692 | the default variation engine: phase 1 (rows that change), phase 2 (recompute on those rows, several variations stacked), histogram and file corrections |
+| `fused.py` | 808 | the default variation engine: phase 1 (rows that change), phase 2 (recompute on those rows, several variations stacked), the direct pass (dense variations), histogram and file corrections |
 | `rows.py` | 312 | row-id set operations and row-wise take / concat / combine / compare for numpy, awkward and dict values |
 | `jagged.py` | 218 | fast paths for the `var * number` layout: elementwise ops, masks, integer indices, row gathers, on the flat numpy contents (the gathers in C++) |
 | **I/O and results** | | |
@@ -40,11 +40,14 @@ About 5,600 lines: 13 Python modules and one C++ file. Reading order for someone
    varied inputs differ and compares them with nominal: the rows R that change. *Phase 2* evaluates everything
    downstream on the rows R only, as a plain pass (unaffected inputs are the nominal values on R). Histograms are
    corrected by −fill(nominal on R) + fill(varied on R); `to_root` replaces the rows R in the variation's file.
+   A variation whose inputs differ on more than 30 % of the rows, with no expensive node after it (a JES shift of
+   every jet), skips both: the *direct pass* recomputes it on the whole chunk and corrects by −fill(nominal chunk) +
+   fill(varied chunk), as a plain rerun would.
 5. **Merging**: results of workers / chunks are merged; `result.value` is set.
 
 The details that make it fast: expensive nodes (`aks.apply`, ONNX) recomputed only on rows whose inputs really
 changed; rows that only enter or leave a selection keep their nominal values; variations replacing the same branches
-are stacked into one phase-2 pass; jagged operations on the plain `var * number` layout run on flat numpy arrays.
+that change few rows are stacked into one phase-2 pass; jagged operations on the plain `var * number` layout run on flat numpy arrays.
 
 ## The C++ extension (`_hep.cpp`)
 
@@ -75,7 +78,7 @@ functions, which a loop does not avoid.
 
 ## Tests
 
-`tests/` (280 tests, synthetic NanoAOD-like trees written in `conftest.py`): each feature against plain awkward /
+`tests/` (281 tests, synthetic NanoAOD-like trees written in `conftest.py`): each feature against plain awkward /
 numpy on the same data; variations against brute-force recomputation; the ROOT-compatibility tests against ROOT
 itself when it is importable (skipped otherwise). `test_collections.py` covers the collection API, `test_api.py` the
 chain API, `test_vector.py` 4-vectors and RDataFrame compatibility, `test_jagged.py` the fast paths, `test_conversions.py`

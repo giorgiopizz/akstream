@@ -567,7 +567,8 @@ def compute(*results, workers=1, validate=0, exact=False, dense_fraction=0.25, c
 
     Chunks that could not be read (read_root(remote_strategy=1 or 2)) are listed in aks.last_failed after the run.
     batch_rows      fused: variations replacing the same branches run their sub-chunks stacked, up to this many rows
-                    per pass (default half the chunk size: same memory as unstacked); 1 disables the stacking
+                    per pass; 1 disables the stacking. Default: half the chunk size (same memory as unstacked), and
+                    only the variations that change at most 5 % of the chunk's rows are stacked
     """
     flat = []
     for r in results:

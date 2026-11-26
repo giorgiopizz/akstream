@@ -209,9 +209,52 @@ def test_apply_when_trigger(events_file, raw, engine):
         np.testing.assert_array_equal(got[v].values(), ref)
 
 
+def test_dense_variation_direct_pass(events_file, raw):
+    """jes moves every jet and pu every weight, with no user function after them: each chunk is recomputed whole and
+    filled minus the nominal fill (direct pass, no comparison with nominal); jer4 moves few jets (fused sub-chunk) and
+    a variation reaching a user function (expensive) is never recomputed whole. Every path validated by brute force
+    and against plain awkward."""
+    def book(df, names):
+        df["w"] = df.genWeight * df.pu
+        jets = df.Jet[(df.Jet.pt > 25) & (abs(df.Jet.eta) < 4.7)]
+        jets = jets[aks.argsort(jets.pt, axis=1, ascending=False)]
+        df["njet"] = aks.num(jets.pt, axis=1)
+        df["ht"] = aks.sum(jets.pt, axis=1)
+        for s in names:
+            df.vary(["Jet_pt", "Jet_mass"], name=s, **{t: [f"Jet_pt_{s}_{t}", f"Jet_mass_{s}_{t}"] for t in ("up", "down")})
+        df.vary("w", up=df.genWeight * df.pu_up, name="pu")
+        sel = df[df.njet >= 2]
+        return jets, sel, {"ht": aks.varied(sel.hist("ht", bins=40, range=(0, 600), weight="w")),
+                           "jetpt": aks.varied(df.hist(jets.pt, bins=30, range=(0, 300), weight="w")),
+                           "sumw": aks.varied(sel.sum("w"))}
+
+    df = aks.read_root(events_file, step=3_000)
+    r = book(df, VARS)[2]
+    got = dict(zip(r, aks.compute(*r.values(), validate=100)))
+    st = aks.last_stats
+    assert st["fused_direct"] == 3 * st["chunks"]  # jes:up, jes:down, pu:up on every chunk
+    for v in ["nominal", "jes:up", "jes:down", "jer4:up", "jer4:down", "pu:up"]:
+        ref = reference(raw, None if v == "nominal" else v)
+        for name in ("ht", "jetpt"):
+            np.testing.assert_allclose(got[name][v].view(flow=True).value, ref[name].view(flow=True).value,
+                                       rtol=1e-10, atol=1e-9, err_msg=f"{name} {v}")
+            np.testing.assert_allclose(got[name][v].view(flow=True).variance, ref[name].view(flow=True).variance,
+                                       rtol=1e-10, atol=1e-9, err_msg=f"{name} {v}")
+        assert got["sumw"][v] == pytest.approx(ref["sumw"], rel=1e-10)
+
+    df = aks.read_root(events_file, step=3_000)
+    _, sel, r = book(df, ["jes"])
+    r["s"] = aks.varied(sel.hist(aks.apply(fake_dnn, sel.ht, sel.ht, sel.njet * 10.0), bins=10, range=(0, 1)))
+    aks.compute(*r.values(), validate=100)
+    st = aks.last_stats
+    assert st["fused_direct"] == st["chunks"]  # pu:up only: jes reaches the user function, compared and recomputed on
+    # the changed rows
+
+
 def test_batched_variations_match_unbatched(events_file, raw):
-    """the jer4 / jes variations replace the same branches: their phase 2 runs stacked, with the same result."""
-    batched = run(events_file, validate=100)
+    """the jer4 / jes variations replace the same branches: their phase 2 runs stacked (batch_rows given: whatever
+    they change; unset, only variations changing few rows are), with the same result."""
+    batched = run(events_file, validate=100, batch_rows=1_500)
     st = dict(aks.last_stats)
     single = run(events_file, batch_rows=1)
     assert st["fused_batches"] > 0 and aks.last_stats.get("fused_batches", 0) == 0

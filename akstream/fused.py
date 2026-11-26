@@ -13,6 +13,11 @@ unaffected nodes are the nominal values on R, phase-1 values are reused, the res
 Histograms are corrected by -fill(nominal on R) + fill(varied on R) (or, when R is every row, the variation's fill
 minus the nominal chunk fill).
 
+A variation whose varied inputs differ on more than DENSE_TRIGGER of the rows (a JES shift of every jet) and that has no
+expensive node to protect is recomputed on the whole chunk instead (the direct pass): no comparison, no sub-chunk, the
+correction is its fill minus the nominal chunk fill. Phase 1 would evaluate the whole chunk anyway, and the comparison
+then costs more than the fill it saves (jets: -30 to -40 % variation time with 20 % to 60 % of the rows changed).
+
 Every expression is row-local, so the rows outside R keep their nominal values exactly: the result equals a full
 recomputation (up to the float summation order of the histogram corrections).
 """
@@ -25,15 +30,17 @@ from . import rows as R
 from .execute import _MISSING, ChunkContext, _deps, _masks
 from .graph import Call, Node, Source, Take, lift
 
-DENSE_TRIGGER = 0.3  # above this fraction of rows with varied inputs, phase 1 runs on the whole chunk (no copies)
+DENSE_TRIGGER = 0.3  # above this fraction of rows with varied inputs: the direct pass (or phase 1 on the whole chunk)
 DENSE_CHANGED = 0.9  # above this fraction of changed rows, phase 2 runs on the whole chunk (no copies)
+BATCH_CHANGED = 0.05  # batch_rows unset: only variations changing at most this fraction of the rows are stacked
 
 
 class FusedInfo:
     """the static split of one variation."""
 
-    def __init__(self, compare, space_affected, value_affected, by_trigger=False):
+    def __init__(self, compare, space_affected, value_affected, by_trigger=False, direct=False):
         self.compare = compare  # nodes compared with nominal in phase 1
+        self.direct = direct  # no expensive node is affected: a dense chunk may run the direct pass
         self.by_trigger = by_trigger  # the rows where the varied inputs change are changed rows too (written results)
         self.space_affected = space_affected  # ids of the spaces whose rows the variation can change
         # ids of the nodes whose value on a row can change (the others are affected only because their selection gains
@@ -107,7 +114,7 @@ def plan_variation(variation, affected, subst, order, children, result_nodes, by
                 continue
             value_affected.add(ch.id)
             stack.append(ch.id)
-    return FusedInfo(list(compare.values()), space_affected, value_affected, by_trigger)
+    return FusedInfo(list(compare.values()), space_affected, value_affected, by_trigger, direct=not downstream)
 
 
 def _aligned_inputs(node):
@@ -365,9 +372,8 @@ class BatchContext(SubContext):
         self._bounds.clear()
 
 
-def trigger_rows(ctx, plan, variation, exact=False):
-    """root ids of the rows where a varied node differs from nominal (None: most rows, use the whole chunk; exact: the
-    ids in any case)."""
+def trigger_rows(ctx, plan, variation):
+    """root ids of the rows where a varied node differs from nominal."""
     parts = []
     for node_id, alt in plan.subst[variation].items():
         node = plan.by_id[node_id]
@@ -375,10 +381,7 @@ def trigger_rows(ctx, plan, variation, exact=False):
         ids = np.flatnonzero(differs)
         idx = ctx.index(node.space)
         parts.append(ids if idx is None else idx[ids])
-    rows = R.union(*parts)
-    if len(rows) > DENSE_TRIGGER * ctx.n and not exact:
-        return None
-    return rows
+    return R.union(*parts)
 
 
 def _masked_changes(sub, ctx, node):
@@ -429,15 +432,24 @@ def changed_rows(sub, ctx, node):
     return R.union(ids[keep][differs], entering, leaving)
 
 
-def phase1(plan, ctx, variation, stats):
-    """(phase-1 pass, changed root ids) of one variation, or None when nothing changes."""
-    info = plan.fused[variation]
+def triggered(plan, ctx, variation, stats):
+    """the rows where the variation's inputs differ, or None when the direct pass is used instead."""
     t0 = time.perf_counter()
-    trigger = trigger_rows(ctx, plan, variation, exact=info.by_trigger)
-    rows1 = None if trigger is not None and len(trigger) > DENSE_TRIGGER * ctx.n else trigger
-    if trigger is not None and not len(trigger):
-        stats["fused_phase1"] += time.perf_counter() - t0
+    trigger = trigger_rows(ctx, plan, variation)
+    stats["fused_phase1"] += time.perf_counter() - t0
+    if plan.fused[variation].direct and len(trigger) > DENSE_TRIGGER * ctx.n:
         return None
+    return trigger
+
+
+def phase1(plan, ctx, variation, stats, trigger):
+    """(phase-1 pass, changed root ids) of one variation, or None when nothing changes. trigger: its rows where the
+    varied inputs differ."""
+    info = plan.fused[variation]
+    if not len(trigger):
+        return None
+    t0 = time.perf_counter()
+    rows1 = None if len(trigger) > DENSE_TRIGGER * ctx.n else trigger
     p1 = SubContext(ctx, rows1, plan.subst[variation], plan.affected[variation], info.space_affected,
                     value_affected=info.value_affected)
     changed = R.union(*[changed_rows(p1, ctx, n) for n in info.compare], *([trigger] if info.by_trigger else []))
@@ -448,8 +460,27 @@ def phase1(plan, ctx, variation, stats):
     return p1, changed
 
 
+def run_direct(plan, ctx, variation, states, stats):
+    """the variation recomputed on every row of the chunk: its fill minus the nominal chunk fill."""
+    info = plan.fused[variation]
+    t0 = time.perf_counter()
+    sub = SubContext(ctx, None, plan.subst[variation], plan.affected[variation], info.space_affected,
+                     value_affected=info.value_affected)
+    stats["fused_rows"] += sub.m
+    stats["fused_direct"] += 1
+    try:
+        fill_corrections(plan.varied_results[variation], states, ctx, sub, np.arange(ctx.n), variation)
+    finally:
+        sub.free()
+    stats["fused_phase2"] += time.perf_counter() - t0
+
+
 def run_variation(plan, ctx, variation, states, opts, stats):
-    found = phase1(plan, ctx, variation, stats)
+    trigger = triggered(plan, ctx, variation, stats)
+    if trigger is None:
+        run_direct(plan, ctx, variation, states, stats)
+        return
+    found = phase1(plan, ctx, variation, stats, trigger)
     if found is None:
         return
     p1, changed = found
@@ -472,12 +503,22 @@ def _phase2_single(plan, ctx, variation, p1, changed, states, stats):
 
 
 def run_batch(plan, ctx, variations, states, opts, stats):
-    """variations of the same structure: phase 1 each, phase 2 stacked in batches of at most batch_rows rows."""
+    """variations of the same structure: phase 1 each, phase 2 stacked in batches of at most batch_rows rows (unset:
+    half the chunk, and only the variations that change few rows: stacking saves the per-pass overhead, which matters
+    for small sub-chunks, and costs composite-id lookups)."""
     limit = opts.get("batch_rows") or max(ctx.n // 2, 1)
+    alone = None if opts.get("batch_rows") else BATCH_CHANGED * ctx.n
     pending, rows = [], 0
     for v in variations:
-        found = phase1(plan, ctx, v, stats)
+        trigger = triggered(plan, ctx, v, stats)
+        if trigger is None:
+            run_direct(plan, ctx, v, states, stats)
+            continue
+        found = phase1(plan, ctx, v, stats, trigger)
         if found is None:
+            continue
+        if alone is not None and len(found[1]) > alone:
+            _phase2_single(plan, ctx, v, *found, states, stats)
             continue
         pending.append((v,) + found)
         rows += len(found[1])

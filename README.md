@@ -113,6 +113,9 @@ Expressions must be **row-local** (row *i* of the output depends only on row *i*
   every row whose varied inputs differ: no column-by-column comparison). Phase 2 evaluates everything downstream once, on
   the sub-chunk R, as a plain pass (unaffected columns are the nominal values on R); histograms are corrected by
   -fill(nominal on R) +fill(varied on R). Nodes changed only through selection membership keep their nominal values.
+  A variation whose inputs differ on more than 30 % of the rows and that reaches no expensive node (a JES shift of
+  every jet) is recomputed on the whole chunk instead (the direct pass, −fill(nominal) +fill(varied)): with most rows
+  moving, the comparison costs more than it saves.
   `aks.apply(fn, *args, when=[exprs])` lets the rows where `exprs` change decide the recomputation of fn (e.g. the
   selected jets, for a function of all the jets).
 * **Variations (engine="delta", and exact=True).** For each variation, a node downstream of a varied column is a *delta*: the rows whose value differs
