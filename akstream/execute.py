@@ -55,7 +55,7 @@ def _check_length(node, value, n):
             _check_length(node, v, n)
         return value
     if isinstance(value, (np.ndarray, ak.Array)):
-        if len(value) != n:
+        if len(value) != n and not node.unaligned:
             raise NonLocalError(f"{node!r} returned {len(value)} rows for {n} input rows: expressions must be row-local "
                                 f"(axis=1 reductions, elementwise maths); use a result (df.sum, df.hist) for reductions")
         return value
@@ -480,6 +480,8 @@ class VariationContext:
         sd = self.space(node.space)
         if node.id not in self.affected and not len(sd.added):
             return CLEAN
+        if node.unaligned:
+            return self._rows_only(node, sd)
         alt = node.variations.get(self.variation)
         if alt is not None:
             return self._varied(node, alt, sd)
@@ -492,6 +494,33 @@ class VariationContext:
         if isinstance(node, Zip):
             return self._zip(node, sd)
         raise TypeError(node)
+
+    def _rows_only(self, node, sd):
+        """an unaligned node (ak.flatten(x), ...): the rows whose objects change, without values (they are recomputed,
+        with the inputs on those rows, by the row-aligned node that uses it)."""
+        parts = []
+        for c in {c.id: c for c in node.inputs()}.values():
+            a = lift(c)
+            d = self.delta(a)
+            if d.full:
+                return Delta(None, None, full=True)
+            parts.append(d.ids if a.space is node.space else self.restrict(d.ids, node.space, sd))
+        ids = R.union(*parts, sd.added)
+        return CLEAN if not len(ids) else Delta(ids, None)
+
+    def _at(self, node, ids):
+        """the values of `node` computed on the rows `ids`: gathered, or recomputed there for an unaligned node."""
+        if not node.unaligned:
+            return self.gather(node, ids)
+        args, kwargs = _call_args(node, lambda n: self._at(lift(n), ids))
+        return R.normalize(_apply(node.fn, args, kwargs))
+
+    def _at_rows(self, node, space, sd):
+        """the values of `node` on every varied row of `space`: as on_rows, recomputed for an unaligned node."""
+        if not node.unaligned:
+            return self.on_rows(node, space, sd)
+        args, kwargs = _call_args(node, lambda n: self._at_rows(lift(n), space, sd))
+        return R.normalize(_apply(node.fn, args, kwargs))
 
     def _varied(self, node, alt, sd):
         """a node replaced by `alt` under this variation: the rows where alt differs from nominal."""
@@ -580,7 +609,7 @@ class VariationContext:
         limit = max(self.dense_fraction, 0.95) if node.expensive else self.dense_fraction
         if len(ids) > limit * sd.size():
             return self._dense(node, sd)
-        args, kwargs = _call_args(node, lambda n: self.gather(lift(n), ids))
+        args, kwargs = _call_args(node, lambda n: self._at(lift(n), ids))
         values = _apply(node.fn, args, kwargs)
         values = _check_length(node, R.normalize(values), len(ids))
         self.stats["recomputed_rows"] += len(ids)
@@ -588,7 +617,7 @@ class VariationContext:
         return Delta(ids, values)
 
     def _dense(self, node, sd):
-        args, kwargs = _call_args(node, lambda n: self.on_rows(lift(n), node.space, sd))
+        args, kwargs = _call_args(node, lambda n: self._at_rows(lift(n), node.space, sd))
         values = _apply(node.fn, args, kwargs)
         self.stats["dense_nodes"] += 1
         return Delta(None, _check_length(node, R.normalize(values), sd.size()), full=True)
@@ -619,7 +648,7 @@ class VariationContext:
         if c is not None:
             return c
         d = self.delta(node)
-        if d.clean or isinstance(node, Source) and not node.variations:
+        if d.clean or isinstance(node, Source) and not node.variations or node.unaligned:  # unaligned: no values
             c = d
         elif d.full:  # a dense delta: back to the rows that really changed
             ids = self._varied_ids(self.space(node.space))

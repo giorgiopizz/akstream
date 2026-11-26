@@ -6,7 +6,9 @@ node produces one value per row of its space. Nodes are hash-consed per dataset 
 Node kinds
     Source  a branch of the input tree (root space only)
     Call    fn(*args, **kwargs) with node arguments resolved to their values; must be row-local (row i of the output
-            depends only on row i of the inputs) -- this is what makes partial recomputation exact
+            depends only on row i of the inputs) -- this is what makes partial recomputation exact. An `unaligned`
+            Call (ak.flatten(x), and what is computed from it) is not one value per row: it is recomputed from its
+            row-aligned inputs together with the row-aligned node that uses it (ak.unflatten(..., counts))
     Take    the value of a parent-space node on the rows of a child space
     Zip     a record (jagged collection) built from field nodes, each field loaded only when touched
 
@@ -50,6 +52,9 @@ class Node:
         self.variations = {}
         self.cutoff = False  # compare with nominal after recomputation and drop the rows that did not change
         self.expensive = False  # cut off its inputs before recomputing it (DNNs, user functions)
+        # not one value per row of its space: an intermediate such as ak.flatten(x) (the objects of every row), only
+        # used to compute row values again (ak.unflatten(..., counts)); never selected, compared or booked
+        self.unaligned = False
 
     def inputs(self):
         """the nodes this node's value is computed from (including the masks of its space)."""

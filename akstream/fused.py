@@ -23,7 +23,7 @@ import numpy as np
 
 from . import rows as R
 from .execute import _MISSING, ChunkContext, _deps, _masks
-from .graph import Call, Node, Source, Take
+from .graph import Call, Node, Source, Take, lift
 
 DENSE_TRIGGER = 0.3  # above this fraction of rows with varied inputs, phase 1 runs on the whole chunk (no copies)
 DENSE_CHANGED = 0.9  # above this fraction of changed rows, phase 2 runs on the whole chunk (no copies)
@@ -83,6 +83,11 @@ def plan_variation(variation, affected, subst, order, children, result_nodes, by
     for i in subst:  # a varied node of the downstream part: compared on its own
         if i in downstream and i in by_id:
             compare[i] = by_id[i]
+    # an unaligned node (ak.flatten(x), ...) has no row values to compare: its row-aligned inputs are compared instead
+    for i, n in list(compare.items()):
+        if getattr(n, "unaligned", False):
+            del compare[i]
+            compare.update((a.id, a) for a in _aligned_inputs(n))
     # x[mask] with x untouched by the variation changes only where the mask changes: compare the mask instead (it is
     # computed anyway; the masked column is then only built in phase 2, on the changed rows)
     for i, n in list(compare.items()):
@@ -103,6 +108,23 @@ def plan_variation(variation, affected, subst, order, children, result_nodes, by
             value_affected.add(ch.id)
             stack.append(ch.id)
     return FusedInfo(list(compare.values()), space_affected, value_affected, by_trigger)
+
+
+def _aligned_inputs(node):
+    """the row-aligned nodes an unaligned node is computed from (through other unaligned nodes)."""
+    out, stack, seen = {}, [node], set()
+    while stack:
+        n = stack.pop()
+        for c in n.inputs():
+            c = lift(c)
+            if c.id in seen:
+                continue
+            seen.add(c.id)
+            if c.unaligned:
+                stack.append(c)
+            else:
+                out[c.id] = c
+    return list(out.values())
 
 
 class SubContext(ChunkContext):
@@ -166,6 +188,8 @@ class SubContext(ChunkContext):
         alt = self.subst.get(node.id)
         if alt is not None:
             return [alt]
+        if node.unaligned:
+            return _deps(node, self._local)
         masks = _masks(node.space, self._local)
         if self.parent is not None and node.id in self.parent.value_affected:
             return masks
@@ -183,6 +207,8 @@ class SubContext(ChunkContext):
         alt = self.subst.get(node.id)
         if alt is not None:
             return self.value(alt)
+        if node.unaligned:  # not per row: never taken from another pass at row positions, recomputed on these rows
+            return self._compute(node)
         if self.parent is not None and node.id in self.parent.value_affected:
             pos = self._parent_pos.get(node.space.id)
             if pos is None:
@@ -275,6 +301,8 @@ class BatchContext(SubContext):
         return [(k, slice(b[k], b[k + 1])) for k in range(self.K)]
 
     def _sub_deps(self, node):
+        if node.unaligned:
+            return _deps(node, self._local)
         masks = _masks(node.space, self._local)
         if node.id in self.subst_ids:
             return masks
@@ -297,6 +325,8 @@ class BatchContext(SubContext):
         return R.concat(pieces)
 
     def _sub(self, node):
+        if node.unaligned:  # recomputed on these rows (see SubContext._sub)
+            return self._compute(node)
         if node.id in self.subst_ids:  # a varied branch: each variation's alternative
             return self._per_variation(node, lambda k, ids: R.take(self.base.value(self.substs[k][node.id]),
                                                                    self.base.positions(node.space, ids)))
@@ -721,12 +751,12 @@ class NominalOnRows(ChunkContext):
     def _deps(self, node):
         if isinstance(node, Take):
             return [node.parent]
-        if node.space.is_root and node.id in self.base.values:
+        if node.space.is_root and node.id in self.base.values and not node.unaligned:
             return []
         return _deps(node, _AllKnown())
 
     def _compute(self, node):
-        if node.space.is_root:
+        if node.space.is_root and not node.unaligned:  # unaligned values are not per row: recomputed on these rows
             v = self.base.values.get(node.id, _MISSING)
             if v is not _MISSING:
                 return R.take(v, self.rows)

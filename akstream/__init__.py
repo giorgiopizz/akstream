@@ -258,7 +258,8 @@ def zip(fields, counts=None, **kwargs):  # noqa: A001 (mirrors ak.zip)
     """lazy ak.zip of columns: a Collection whose fields stay separate until a record is really needed. With ak.zip's
     options (with_name="Momentum4D", behavior=..., depth_limit=...): the lazy ak.zip, a column of records with that
     behavior (scikit-hep vector's methods and properties work on it: v.mass, v.deltaR(w), v1 + v2)."""
-    if not kwargs and isinstance(fields, dict) and all(isinstance(v, Expr) for v in fields.values()):
+    if not kwargs and isinstance(fields, dict) and all(isinstance(v, Expr) and not v.node.unaligned
+                                                       for v in fields.values()):
         return zip_record(fields, counts)
     if counts is not None:
         raise TypeError("aks.zip(counts=...) only for a plain zip of columns (no ak.zip options)")
@@ -291,7 +292,9 @@ _AXIS_FUNCTIONS = {"sum", "prod", "any", "all", "count", "count_nonzero", "min",
                    "std", "var", "moment", "ptp", "softmax", "sort", "argsort", "local_index", "run_lengths",
                    "combinations", "argcombinations", "cartesian", "argcartesian", "flatten", "ravel", "cumsum",
                    "linear_fit", "corr", "covar", "nansum", "nanprod", "nanmin", "nanmax", "nanargmin", "nanargmax",
-                   "nanmean", "nanstd", "nanvar", "firsts", "singletons", "pad_none", "num", "unflatten"}
+                   "nanmean", "nanstd", "nanvar", "firsts", "singletons", "pad_none", "num"}
+# (ak.unflatten(values, counts) with its default axis=0 is how the objects of ak.flatten come back to rows; on a row
+# column it changes the number of rows, which the row check refuses)
 
 
 class _AxisChecked:
@@ -315,6 +318,33 @@ class _AxisChecked:
         return self.fn(*args, **kwargs)
 
 
+# awkward functions that return a tuple of arrays: one lazy column per array
+_TUPLES = {"broadcast_arrays", "broadcast_fields", "unzip"}
+_as_columns = {}
+
+
+def _tuple_result(name, fn, args, kwargs):
+    if name == "unzip":
+        x = args[0]
+        if isinstance(x, Collection):
+            return tuple(x.field(f) for f in x.fields)
+        from .infer import Unknown, empty_value
+        try:
+            fields = _ak.fields(empty_value(x.node))
+        except Unknown:
+            raise TypeError("ak.unzip of a lazy column whose fields are not known before computing it: take the "
+                            "fields by name (x['a'], x.b)") from None
+        return tuple(x[f] for f in fields) if fields else (x,)
+    run = _as_columns.get(name)
+    if run is None:
+        def run(*a, **k):
+            return {str(i): v for i, v in enumerate(fn(*a, **k))}
+        run.__name__ = name
+        _as_columns[name] = run
+    out = call(run, *args, _name=name, **kwargs)
+    return tuple(out[str(i)] for i in range(len(args)))
+
+
 def _fieldwise(fn, coll, args, kwargs):
     """fn on every field of a collection: a collection (counts from its first field when computed)."""
     fields = coll.fields
@@ -336,6 +366,8 @@ def __getattr__(name):
         def w(*args, **kwargs):
             if name in _FIELDWISE and args and isinstance(args[0], Collection):
                 return _fieldwise(w, args[0], args[1:], kwargs)
+            if name in _TUPLES:
+                return _tuple_result(name, fn, args, kwargs)
             return call(target, *args, _name=name, **kwargs)
         w.__name__ = name
         w.__doc__ = f"lazy ak.{name}\n\n" + (fn.__doc__ or "")

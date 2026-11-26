@@ -198,7 +198,20 @@ Available on columns:
   `v.boost_p4(w)`), `v1 + v2`, `v[v.pt > 30]` and `ak.combinations(v, 2)` are lazy too (vector is registered in the
   worker processes); akstream's own `aks.p4` (below) is faster and follows ROOT's arithmetic;
 * `e.astype(np.float32)`, indexing `e[:, 0]`, `e[:, ::-1]`, `e[mask]`, attribute access on records / 4-vectors
-  (`e.mass`) and method calls (`e.deltaR(f)`), `e["field"]` on dict-valued columns.
+  (`e.mass`) and method calls (`e.deltaR(f)`), `e["field"]` on dict-valued columns;
+* `e[mask]` with **one boolean per row** selects rows, as in awkward (`mll[mll > 100]`, `jets[ak.num(jets) >= 2]`):
+  the same rows as `df[mask]` (columns of both combine), and a result booked on the frame with such a column is
+  filled on those rows (`df.hist(df.mll[m], weight=df.genWeight)` takes the weight there). A jagged mask keeps
+  objects, as before. Which one it is comes from the types (the expression evaluated on empty inputs at booking time);
+* `ak.flatten(x)` (the objects of every row one after the other) as an intermediate that comes back to rows:
+  `ak.unflatten(f(ak.flatten(x)), ak.num(x, axis=1))`; under a variation it is recomputed with its row inputs on the
+  changed rows. It cannot be selected or booked itself (book the jagged column: it fills one entry per object), and
+  `ak.flatten(x[ak.argmax(y, axis=1, keepdims=True)])` / `ak.flatten(ak.pad_none(x, 1, clip=True))` are one value per
+  row (row columns);
+* `ak.broadcast_arrays(a, b)`, `ak.broadcast_fields`, `ak.unzip`: a tuple of lazy columns.
+
+Not row-local, so not expressions: totals (`ak.sum(x, axis=None)`: `df.sum`), single rows or row ranges (`x[3]`,
+`x[10:20]`: `df.head`, `df.peek`), and an object-level array as the final value (`ak.ravel(x)`).
 
 **Expression strings** (in `define`, `filter`, `eval`, `hist`, weights, `vary`) accept Python or C++ syntax:
 `&&`, `||`, `!`, `true` / `false`, `std::abs(x)`, and the conditional `c ? a : b` (nested, inside brackets and

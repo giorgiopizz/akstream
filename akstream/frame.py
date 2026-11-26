@@ -30,7 +30,7 @@ import awkward as ak
 import numpy as np
 
 from . import results as res
-from .expr import Collection, Expr, call, source_expr, take
+from .expr import Collection, Expr, call, implicit_space, lift_into, source_expr, take
 from .graph import Call, Space, Source
 
 
@@ -172,8 +172,7 @@ class Frame:
     def _select(self, mask):
         if mask.space is not self._space:
             raise ValueError("the selection mask must be built from this frame's columns")
-        mask = call(_selection_mask, mask, _name="mask")  # None (e.g. mjj of an event without two jets): fails
-        space = Space(self._dataset, parent=self._space, mask=mask.node)
+        space = implicit_space(mask)  # None (e.g. mjj of an event without two jets) fails; the space x[mask] makes
         inherited = {k: self._lookup(k) for k in self.columns}  # every defined column, in this frame's space
         return Frame(self._dataset, space, inherited=inherited, parent=self, collections=self._new_collections)
 
@@ -394,16 +393,34 @@ class Frame:
             return False
 
     # ------------------------------------------------------------ results
-    def _expr(self, x):
+    def _expr(self, x, below=False):
+        """a column of this frame (below: or of a selection made from its columns inside an expression, x[mask])."""
         if isinstance(x, str):
             x = self[x] if self._has(x) else self.eval(x)
         if isinstance(x, Collection):
             raise TypeError("histogram a field of the collection (jets.pt), not the collection")
         if not isinstance(x, Expr):
             raise TypeError(f"expected a column, got {type(x).__name__}")
-        if x.space is not self._space:
+        if x.node.unaligned:
+            raise ValueError(f"{x.node!r} is not one value per row (computed from ak.flatten): book the jagged column "
+                             f"itself (a jagged column fills one entry per object), or ak.unflatten it back to rows")
+        if x.space is not self._space and not (below and self._space in x.space.ancestors()):
             raise ValueError("a result must use the columns of the frame it is booked on")
         return x
+
+    def _booking(self, values):
+        """(frame, values): columns of a selection made inside an expression (x[mask], below this frame) are booked on
+        that selection's rows, with the frame's other columns taken there; they must be on one chain of selections."""
+        deepest = self._space
+        for v in values:
+            if v is None or v.space is deepest or v.space in deepest.ancestors():
+                continue
+            if deepest not in v.space.ancestors():
+                raise ValueError("a result mixes columns of two different selections")
+            deepest = v.space
+        if deepest is self._space:
+            return self, values
+        return Frame(self._dataset, deepest), [None if v is None else lift_into(v, deepest) for v in values]
 
     def hist(self, x, bins=None, range=None, weight=None, edges=None, axes=None, name=None):
         """a weighted histogram (hist.Hist with Weight storage) of a column (name, expression string or lazy column).
@@ -412,7 +429,7 @@ class Frame:
         with one axis per column in `axes` ((n, lo, hi), a list of edges, or an axis).
         Jagged columns fill one entry per object."""
         xs = x if isinstance(x, (list, tuple)) and axes is not None else [x]
-        cols = [self._expr(c) for c in xs]
+        cols = [self._expr(c, below=True) for c in xs]
         if axes is None:
             if isinstance(bins, tuple) and len(bins) == 3:
                 axes = [res.Regular(*bins, name=_name(xs[0]))]
@@ -428,8 +445,9 @@ class Frame:
                     else res.make_axis(axis=a) for a, c in zip(axes, xs)]
         if len(axes) != len(cols):
             raise ValueError("one axis per column")
-        w = self._expr(weight) if weight is not None else None
-        return res.Hist(self, cols, axes, w, name=name)
+        w = self._expr(weight, below=True) if weight is not None else None
+        frame, (*cols, w) = self._booking(cols + [w])
+        return res.Hist(frame, cols, axes, w, name=name)
 
     def hists(self, specs, weight=None, varied=False):
         """several histograms at once: {name: binning} (the column of the same name) or {name: (column, binning)};
@@ -446,8 +464,10 @@ class Frame:
         return out
 
     def sum(self, column=None, weight=None):
-        return res.Sum(self, self._expr(column) if column is not None else None,
-                       self._expr(weight) if weight is not None else None)
+        c = self._expr(column, below=True) if column is not None else None
+        w = self._expr(weight, below=True) if weight is not None else None
+        frame, (c, w) = self._booking([c, w])
+        return res.Sum(frame, c, w)
 
     def count(self, *args, **kwargs):
         """the number of rows (entries passing the selections); a sum of weights is df.sum("weight")."""
@@ -527,7 +547,10 @@ class Frame:
         input (the selections apply after: fewer than n rows when they cut), computed now: to look at a column, or at
         the fields of a record returned by aks.apply."""
         from .engine import compute
-        r = res.Collect(self, [expr], names=["value"])
+        frame = self
+        if isinstance(expr, Expr):
+            frame, (expr,) = self._booking([self._expr(expr, below=True)])
+        r = res.Collect(frame, [expr], names=["value"])
         out, = compute(r, max_entries=n)
         return out["value"]
 
@@ -563,14 +586,6 @@ class GroupBy:
 
     def count(self):
         return res.GroupSum(self.frame, self.key, None, None)
-
-
-def _selection_mask(mask):
-    """a selection mask with None (an option array: a comparison with a missing value) as numpy bool, None failing;
-    anything else as it is (checked when the rows are taken)."""
-    if isinstance(mask, ak.Array) and mask.ndim == 1 and mask.layout.is_option:
-        return np.asarray(ak.fill_none(mask, False), bool)
-    return mask
 
 
 def _from_cpp(expr):

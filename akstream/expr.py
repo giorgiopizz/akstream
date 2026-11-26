@@ -78,9 +78,99 @@ def call(fn, *args, _name=None, _expensive=False, _cutoff=False, **kwargs):
     if node is None:
         node = Call(space, fn, args, kwargs, _name)
         node.expensive, node.cutoff = _expensive, _cutoff
+        node.unaligned = _unaligned(node)
         cache[k] = node
         space.dataset.keep.append(fn)  # id(fn) stays unique while the dataset lives
     return Expr(node)
+
+
+_FLATTENING = {"flatten", "ravel"}  # awkward functions whose output has the objects of every row, one after the other
+
+
+def _unaligned(node):
+    """a Call that is not one value per row of its space: ak.flatten / ak.ravel of a row column (axis 1 or None), or
+    computed from such a node, except ak.unflatten(values, counts) with counts per row (the rows again)."""
+    inputs = node.inputs()
+    if node.name == "unflatten":
+        counts = node.args[1] if len(node.args) > 1 else node.kwargs.get("counts")
+        return isinstance(counts, Node) and counts.unaligned
+    if any(n.unaligned for n in inputs):
+        return True
+    if node.name not in _FLATTENING or not node.args or not isinstance(node.args[0], Node):
+        return False
+    if node.name == "ravel":
+        return True
+    if _one_per_row(node.args[0]):
+        return False
+    axis = node.kwargs.get("axis", node.args[1] if len(node.args) > 1 else 1)
+    if axis is None or axis == 1:
+        return True
+    if isinstance(axis, int) and axis < 0:
+        from .infer import ndim
+        d = ndim(node.args[0])
+        return d is not None and d + axis == 1
+    return False
+
+
+def _one_per_row(node):
+    """a jagged column with exactly one entry per row (ak.flatten of it is one value per row): x[ak.argmax(y, axis=1,
+    keepdims=True)] (None for an empty row) and ak.pad_none(x, 1, clip=True)."""
+    if not isinstance(node, Call):
+        return False
+    if node.name == "getitem" and len(node.args) == 2 and isinstance(node.args[1], Call):
+        idx = node.args[1]
+        return idx.name in ("argmax", "argmin") and idx.kwargs.get("keepdims") is True and idx.kwargs.get("axis", -1) \
+            in (1, -1)
+    if node.name == "pad_none":
+        target = node.args[1] if len(node.args) > 1 else node.kwargs.get("target")
+        return target == 1 and node.kwargs.get("clip") is True and node.kwargs.get("axis", 1) == 1
+    return False
+
+
+def implicit_space(mask):
+    """the selection `mask` (one boolean per row) makes inside an expression (x[mask], as in awkward): one space per
+    mask node, the one df[mask] makes too, so columns of both combine."""
+    from .graph import Space
+    if mask.node.unaligned:
+        raise ValueError("a selection mask must be one boolean per row, not computed from ak.flatten")
+    sel = call(_selection_mask, mask, _name="mask")
+    cache = mask.space.dataset.cache
+    k = ("space", mask.space.id, sel.node.id)
+    space = cache.get(k)
+    if space is None:
+        space = cache[k] = Space(mask.space.dataset, parent=mask.space, mask=sel.node)
+    return space
+
+
+def _selection_mask(mask):
+    """a selection mask with None (an option array: a comparison with a missing value) as numpy bool, None failing;
+    anything else as it is (checked when the rows are taken)."""
+    if isinstance(mask, ak.Array) and mask.ndim == 1 and mask.layout.is_option:
+        return np.asarray(ak.fill_none(mask, False), bool)
+    return mask
+
+
+def _row_mask(item, space):
+    """item is a lazy column of this space with one boolean per row (x[item] selects rows)."""
+    if not isinstance(item, Expr) or item.space is not space:
+        return False
+    from .infer import is_row_mask
+    return bool(is_row_mask(item.node))
+
+
+def lift_into(value, space):
+    """an Expr / Collection of `space` or of an ancestor selection, on the rows of `space`."""
+    chain = []
+    s = space
+    while s is not None and s is not value.space:
+        chain.append(s)
+        s = s.parent
+    if s is None:
+        raise ValueError("the column is not in this selection or one above it")
+    for child in reversed(chain):
+        value = value.take_into(child, lambda e, c=child: take(e, c)) if isinstance(value, Collection) \
+            else take(value, child)
+    return value
 
 
 class Expr:
@@ -160,6 +250,8 @@ class Expr:
     __hash__ = object.__hash__
 
     def __getitem__(self, item):
+        if _row_mask(item, self.space):  # one boolean per row: a selection of rows, as in awkward
+            return take(self, implicit_space(item))
         return call(operator.getitem, self, item, _name="getitem", _cutoff=_is_selection(item))
 
     def __getattr__(self, name):
@@ -294,6 +386,9 @@ class Collection:
             return self.field(item)
         if isinstance(item, list) and all(isinstance(x, str) for x in item):
             return Collection(self._space, item, self.field, self._counts_fn, self._name)
+        if _row_mask(item, self._space):  # one boolean per row: a selection of rows, as in awkward
+            child = implicit_space(item)
+            return self.take_into(child, lambda e: take(e, child))
         parent = self
         key_node = item.node if isinstance(item, Expr) else None
 
@@ -345,6 +440,9 @@ def take(expr, child_space):
     if node is None:
         if expr.node.space is not child_space.parent:
             raise ValueError("take: the column is not in the parent selection")
+        if expr.node.unaligned:
+            raise ValueError(f"{expr.node!r} is not one value per row (computed from ak.flatten): it cannot go through a "
+                             f"selection; select first, or ak.unflatten it back to rows")
         node = cache[k] = Take(child_space, expr.node)
     return Expr(node)
 
