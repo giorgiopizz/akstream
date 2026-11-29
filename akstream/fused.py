@@ -22,6 +22,7 @@ Every expression is row-local, so the rows outside R keep their nominal values e
 recomputation (up to the float summation order of the histogram corrections).
 """
 import operator
+import os
 import time
 
 import numpy as np
@@ -33,6 +34,9 @@ from .graph import Call, Node, Source, Take, lift
 DENSE_TRIGGER = 0.3  # above this fraction of rows with varied inputs: the direct pass (or phase 1 on the whole chunk)
 DENSE_CHANGED = 0.9  # above this fraction of changed rows, phase 2 runs on the whole chunk (no copies)
 BATCH_CHANGED = 0.05  # batch_rows unset: only variations changing at most this fraction of the rows are stacked
+# the pending variations of a stacked batch hold their phase-1 values on their changed rows only; past this many bytes
+# the batch runs early
+STACK_BYTES = int(os.environ.get("AKSTREAM_STACK_BYTES", 256 << 20))
 
 
 class FusedInfo:
@@ -51,7 +55,12 @@ class FusedInfo:
 def plan_variation(variation, affected, subst, order, children, result_nodes, by_trigger=False):
     by_id = {n.id: n for n in order}
     downstream = set()
+    # the expensive nodes (DNNs, user functions) and what reads a checkpointed column (aks.checkpoint) are recomputed
+    # only on the rows whose inputs changed: compared with nominal before them
     stack = [i for i in affected if getattr(by_id.get(i), "expensive", False)]
+    for i in affected:
+        if getattr(by_id.get(i), "checkpoint", False):
+            stack.extend(c.id for c in children.get(i, ()) if c.id in affected)
     while stack:
         i = stack.pop()
         if i in downstream:
@@ -163,7 +172,7 @@ class SubContext(ChunkContext):
         if idx is None:
             return ids
         if len(ids) < 64:
-            return np.searchsorted(idx, ids)
+            return R.positions(ids, idx)
         return self.inverse(space)[ids]
 
     def root_ids(self, space):
@@ -276,7 +285,7 @@ class SubContext(ChunkContext):
         elif theirs is None:
             pos = mine
         else:
-            pos = np.searchsorted(theirs, mine if mine is not None else np.arange(self.base.n))
+            pos = R.positions(mine if mine is not None else np.arange(self.base.n), theirs)
             if len(pos) == len(theirs):
                 pos = None
         self._seed_pos[space.id] = pos
@@ -297,7 +306,7 @@ class BatchContext(SubContext):
 
     # composite ids: positions by binary search (an inverse map would be K x N long)
     def positions(self, space, ids):
-        return np.searchsorted(self.root_ids(space), ids)
+        return R.positions(ids, self.root_ids(space))
 
     def parts(self, space):
         """[(k, slice)] of the rows of `space` that belong to variation k."""
@@ -341,7 +350,7 @@ class BatchContext(SubContext):
             return R.take(self.parent.value(node), self.parent.positions(node.space, self.root_ids(node.space)))
         if all(node.id in sd.values for sd in self.seeds):  # computed in each variation's phase 1
             return self._per_variation(node, lambda k, ids: R.take(
-                self.seeds[k].values[node.id], np.searchsorted(self.seeds[k].root_ids(node.space), ids)))
+                self.seeds[k].values[node.id], R.positions(ids, self.seeds[k].root_ids(node.space))))
         if node.id not in self.affected and node.space.id not in self.space_affected:
             return R.take(self.base.value(node), self.base.positions(node.space, self.root_ids(node.space) % self.N))
         if isinstance(node, Source):
@@ -460,8 +469,8 @@ def phase1(plan, ctx, variation, stats, trigger):
     return p1, changed
 
 
-def run_direct(plan, ctx, variation, states, stats):
-    """the variation recomputed on every row of the chunk: its fill minus the nominal chunk fill."""
+def run_direct(plan, ctx, variation, states, stats, exact=False):
+    """the variation recomputed on every row of the chunk: its fill minus the nominal chunk fill (exact: its fill)."""
     info = plan.fused[variation]
     t0 = time.perf_counter()
     sub = SubContext(ctx, None, plan.subst[variation], plan.affected[variation], info.space_affected,
@@ -469,25 +478,68 @@ def run_direct(plan, ctx, variation, states, stats):
     stats["fused_rows"] += sub.m
     stats["fused_direct"] += 1
     try:
-        fill_corrections(plan.varied_results[variation], states, ctx, sub, np.arange(ctx.n), variation)
+        fill_corrections(plan.varied_results[variation], states, ctx, sub, np.arange(ctx.n), variation, exact)
     finally:
         sub.free()
     stats["fused_phase2"] += time.perf_counter() - t0
 
 
 def run_variation(plan, ctx, variation, states, opts, stats):
+    """one variation of one chunk. exact (compute(exact=True)): its histograms filled with every row of the varied
+    selections (the nominal values where nothing changed, the recomputed ones elsewhere), in row order: bit for bit the
+    fill of a full recomputation, instead of nominal + correction."""
+    exact = opts.get("exact", False)
     trigger = triggered(plan, ctx, variation, stats)
     if trigger is None:
-        run_direct(plan, ctx, variation, states, stats)
+        run_direct(plan, ctx, variation, states, stats, exact)
         return
     found = phase1(plan, ctx, variation, stats, trigger)
     if found is None:
+        if exact:
+            _exact_unchanged(plan.varied_results[variation], states, variation)
         return
     p1, changed = found
-    _phase2_single(plan, ctx, variation, p1, changed, states, stats)
+    _phase2_single(plan, ctx, variation, p1, changed, states, stats, exact)
 
 
-def _phase2_single(plan, ctx, variation, p1, changed, states, stats):
+def _exact_unchanged(results, states, variation):
+    """exact mode, a chunk the variation does not change: its histograms get the chunk's nominal fill."""
+    for h in results:
+        if hasattr(h, "record_variation"):
+            continue
+        st = states[id(h)]
+        st["direct"].setdefault(variation, type(st["chunk"])(h.size)).add(st["chunk"])
+
+
+def _exact_fill(results, states, ctx, sub, changed, variation):
+    """exact mode: each histogram filled with every row of its varied selection, in root-id order: nominal values on
+    the rows outside `changed` (unchanged by the variation), the sub-pass's values on its rows (every row of the
+    selection with a value under the variation that changed)."""
+    for h in results:
+        st = states[id(h)]
+        acc = st["direct"].setdefault(variation, type(st["chunk"])(h.size))
+        space = h.space
+        new_ids = sub.root_ids(space)
+
+        def varied(n, ids=new_ids):
+            return R.take(sub.value(n), sub.positions(n.space, ids))
+
+        if sub.rows is None:  # every row recomputed
+            acc.add(h._fill_with(varied, len(new_ids)))
+            continue
+        nominal_ids = np.arange(ctx.n) if space.is_root else ctx.index(space)
+        keep = np.flatnonzero(~R.member(nominal_ids, changed))
+        merged = np.concatenate([nominal_ids[keep], new_ids])
+        order = np.argsort(merged, kind="stable")
+        from_new = order >= len(keep)
+
+        def full(n):
+            return R.combine(R.take(ctx.value_at(n, space), keep), varied(n), from_new)
+
+        acc.add(h._fill_with(full, len(merged)))
+
+
+def _phase2_single(plan, ctx, variation, p1, changed, states, stats, exact=False):
     info = plan.fused[variation]
     t1 = time.perf_counter()
     rows2 = None if len(changed) > DENSE_CHANGED * ctx.n else changed
@@ -495,11 +547,54 @@ def _phase2_single(plan, ctx, variation, p1, changed, states, stats):
                     value_affected=info.value_affected)
     stats["fused_rows"] += p2.m
     try:
-        fill_corrections(plan.varied_results[variation], states, ctx, p2, changed, variation)
+        fill_corrections(plan.varied_results[variation], states, ctx, p2, changed, variation, exact)
     finally:
         p2.free()
         p1.free()
     stats["fused_phase2"] += time.perf_counter() - t1
+
+
+class _Seed:
+    """a phase-1 pass reduced to its changed rows: the values a stacked phase 2 reads (on root ids it asks for, which are
+    changed rows), each node's on the rows of its space that changed."""
+
+    def __init__(self, values, ids, nbytes):
+        self.values, self._ids, self.nbytes = values, ids, nbytes
+
+    def root_ids(self, space):
+        return self._ids[space.id]
+
+    index = root_ids  # as a SubContext seed (a batch of one variation): its rows of each space
+
+    def free(self):
+        self.values.clear()
+        self._ids.clear()
+
+
+def _nbytes(v):
+    if isinstance(v, dict):
+        return sum(_nbytes(x) for x in v.values())
+    return int(getattr(v, "nbytes", 0) or 0)
+
+
+def _compact(plan, p1, changed):
+    """p1 kept only on the changed rows (its whole-chunk values freed): what waits in a stacked batch."""
+    values, ids, nbytes = {}, {}, 0
+    for nid, v in p1.values.items():
+        node = plan.by_id.get(nid)
+        if node is None or node.unaligned:  # alternatives and unaligned nodes: phase 2 takes / recomputes them itself
+            continue
+        sp = node.space
+        hit = ids.get(sp.id)
+        if hit is None:
+            rid = p1.root_ids(sp)
+            pos = np.flatnonzero(R.member(rid, changed))
+            hit = ids[sp.id] = (rid[pos], pos, len(pos) == len(rid))
+        rid, pos, whole = hit
+        values[nid] = v if whole else R.take(v, pos)
+        nbytes += _nbytes(values[nid])
+    p1.free()
+    return _Seed(values, {k: r for k, (r, _, _) in ids.items()}, nbytes)
 
 
 def run_batch(plan, ctx, variations, states, opts, stats):
@@ -508,7 +603,7 @@ def run_batch(plan, ctx, variations, states, opts, stats):
     for small sub-chunks, and costs composite-id lookups)."""
     limit = opts.get("batch_rows") or max(ctx.n // 2, 1)
     alone = None if opts.get("batch_rows") else BATCH_CHANGED * ctx.n
-    pending, rows = [], 0
+    pending, rows, held = [], 0, 0
     for v in variations:
         trigger = triggered(plan, ctx, v, stats)
         if trigger is None:
@@ -520,11 +615,14 @@ def run_batch(plan, ctx, variations, states, opts, stats):
         if alone is not None and len(found[1]) > alone:
             _phase2_single(plan, ctx, v, *found, states, stats)
             continue
-        pending.append((v,) + found)
-        rows += len(found[1])
-        if rows >= limit:
+        p1, changed = found
+        seed = _compact(plan, p1, changed)  # bounded memory: only the changed rows wait for the batch
+        pending.append((v, seed, changed))
+        rows += len(changed)
+        held += seed.nbytes
+        if rows >= limit or held > STACK_BYTES:
             _phase2_batch(plan, ctx, pending, states, stats)
-            pending, rows = [], 0
+            pending, rows, held = [], 0, 0
     if pending:
         _phase2_batch(plan, ctx, pending, states, stats)
 
@@ -610,7 +708,7 @@ def _fill_targets(first, targets, values_at, sign):
         return
     from .results import _boost_axis, _fill_arrays, accumulate
     size = first.size
-    sels = [slice(None) if len(rows) == len(union) else np.searchsorted(union, rows) for _, _, rows in targets]
+    sels = [slice(None) if len(rows) == len(union) else R.positions(rows, union) for _, _, rows in targets]
     cols = [values[c.id] for c in first.columns]
     weight = values[first.weight.id] if first.weight is not None else None
     if all(_boost_axis(a) is not None for a in first.axes):
@@ -643,7 +741,7 @@ def _fill_targets(first, targets, values_at, sign):
             acc.count -= count[part]
 
 
-def fill_corrections(results, states, ctx, sub, changed, variation):
+def fill_corrections(results, states, ctx, sub, changed, variation, exact=False):
     """histogram corrections of one variation from its sub-chunk pass. Histograms with the same columns, weight and
     binning on different selections (a variable in several regions) are filled together: their bins are computed once
     on the union of the rows, then one bincount with the region as an offset of the bin index."""
@@ -653,6 +751,9 @@ def fill_corrections(results, states, ctx, sub, changed, variation):
                            [R.take(sub.value(n), sub.positions(n.space, ids)) for n in w.columns],
                            replace_all=sub.rows is None)
     results = [r for r in results if not hasattr(r, "record_variation")]
+    if exact:
+        _exact_fill(results, states, ctx, sub, changed, variation)
+        return
     groups = {}
     for h in results:
         if getattr(h, "axes", None) and all(n is not None for n in h.nodes()):
@@ -704,7 +805,7 @@ def _grouped_fill(hists, accs, side, rows_of, values_at, sign, cache):
     if hit is None:
         rows = [rows_of(h.space) for h in hists]
         union = R.union(*[r for r in rows if len(r)])
-        sels = [None if len(r) == len(union) else np.searchsorted(union, r) for r in rows]
+        sels = [None if len(r) == len(union) else R.positions(r, union) for r in rows]
         hit = cache[key] = (rows, union, sels)
     rows_per_hist, union, sels = hit
     if not len(union):
@@ -787,7 +888,7 @@ class NominalOnRows(ChunkContext):
         return self.m
 
     def positions(self, space, ids):
-        return np.searchsorted(self.rows, ids)
+        return R.positions(ids, self.rows)
 
     def _deps(self, node):
         if isinstance(node, Take):

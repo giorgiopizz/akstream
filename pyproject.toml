@@ -1,17 +1,17 @@
 [build-system]
-requires = ["setuptools>=64", "pybind11>=2.12"]
+requires = ["setuptools>=64", "nanobind>=2.0", "numpy>=1.26"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "akstream"
 version = "0.1.1"
-description = "Streaming, pandas-like analysis of ROOT trees with awkward arrays, uproot I/O and sparse systematic variations"
+description = "Streaming, pandas-like analysis of ROOT trees with awkward arrays, native C++ ROOT I/O and sparse systematic variations"
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "Giorgio Pizzati" }]
 requires-python = ">=3.10"
-dependencies = ["awkward>=2.8", "uproot>=5.6", "numpy>=1.26", "hist>=2.7", "boost-histogram>=1.3", "cloudpickle"]
-keywords = ["HEP", "ROOT", "awkward", "uproot", "dataframe", "systematics", "NanoAOD"]
+dependencies = ["awkward>=2.8", "numpy>=1.26", "hist>=2.7", "boost-histogram>=1.3", "cloudpickle"]
+keywords = ["HEP", "ROOT", "awkward", "dataframe", "systematics", "NanoAOD"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
@@ -35,7 +35,7 @@ Issues = "https://gh.hhj520.top/giorgiopizz/akstream/issues"
 [project.optional-dependencies]
 onnx = ["onnxruntime"]
 parquet = ["pyarrow"]
-test = ["pytest", "pandas", "pyarrow", "vector"]
+test = ["pytest", "pandas", "pyarrow", "vector", "uproot>=5.6"]  # uproot: the independent reference in the tests
 
 [tool.setuptools]
 packages = ["akstream"]

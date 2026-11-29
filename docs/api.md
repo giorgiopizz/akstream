@@ -1,6 +1,6 @@
 # akstream API
 
-akstream reads ROOT trees with uproot, chunk by chunk, and evaluates lazy column expressions on them. One pass over the
+akstream reads ROOT trees with its own C++ reader (`akstream.root`), chunk by chunk, and evaluates lazy column expressions on them. One pass over the
 files fills every booked result; systematic variations are evaluated only on the rows they change. The interface
 mixes three styles that all build the same lazy graph:
 
@@ -37,8 +37,7 @@ Contents: [Reading](#reading) · [Columns](#columns-and-expressions) · [Collect
 
 ```python
 aks.read_root(files, tree="Events", step=200_000, entry_start=0, entry_stop=None, threads=0, friends=None,
-              rdf_compatible=False, remote_strategy=0, retries=3, retry_delay=10.0, timeout=30.0,
-              uproot_options=None) -> Frame
+              rdf_compatible=False, remote_strategy=0, retries=3, retry_delay=10.0, timeout=30.0) -> Frame
 ```
 
 | argument | |
@@ -46,12 +45,11 @@ aks.read_root(files, tree="Events", step=200_000, entry_start=0, entry_stop=None
 | `files` | a path, a glob, a list of them, or `"file.root:tree"`; an entry that is itself a list holds replicas of one file (see [below](#replicas)) |
 | `step` | entries per chunk: memory scales with it (a few hundred thousand is typical) |
 | `entry_start`, `entry_stop` | entry range (applied when there is a single file) |
-| `threads` | uproot decompression threads per process |
+| `threads` | decompression threads per process (0: the calling thread) |
 | `friends` | `{tree name: files}` friend trees (as `TTree::AddFriend`): one file per main file, same order, same entries; their branches become columns. `aks.Friend(files, match={"gj_event": "event"})` also checks, on every chunk, that the friend branch equals the main-tree branch |
 | `rdf_compatible` | evaluate as C++ / RDataFrame does (see [below](#reproducing-rdataframe-bit-for-bit)) |
 | `remote_strategy`, `retries`, `retry_delay` | what to do with chunks that cannot be read (see [below](#unreadable-chunks-remote-files)) |
-| `timeout` | seconds per request to the file server (see [below](#timeout)); `None`: uproot's default |
-| `uproot_options` | more `uproot.open` options, e.g. `{"handler": ..., "num_workers": ...}` (the timeout goes as `timeout=`) |
+| `timeout` | seconds per request to the file server (see [below](#timeout)); `None`: no limit (XRootD's own for `root://`) |
 
 Only the branches that the booked results need are read. `df.branches`, `df.dtypes` and `df.collections` describe
 the tree; `df.entry` is the entry number in its file (`rdfentry_`).
@@ -94,9 +92,9 @@ luminosity, so check `aks.last_failed` before using the result.
 Every file is opened with `timeout=30` seconds (`read_root(timeout=...)`, `read_samples(timeout=...)`), so that a
 server that stops answering raises, and `remote_strategy` applies, instead of hanging: without one, an XRootD request
 waits for the client's own limit, 30 minutes. The limit is per request (an open, a stat, one vector read), not per
-chunk (whole seconds, rounded up: the XRootD client takes an int): over a slow link with large chunks a single vector
+chunk (for `root://` whole seconds, rounded up: the XRootD client takes an int): over a slow link with large chunks a single vector
 read can take longer, so raise it there. A timed-out read
-carries the hint in its error (and in the records). `timeout=None` gives uproot's default.
+carries the hint in its error (and in the records). `timeout=None` sets no limit.
 
 ### Replicas
 
@@ -118,7 +116,7 @@ them.
 ### Several samples
 
 `aks.read_samples(samples, tree="Events", step=200_000, threads=0, rdf_compatible=False,
-remote_strategy=0, retries=3, retry_delay=10.0, timeout=30.0, uproot_options=None)` is one frame over several samples:
+remote_strategy=0, retries=3, retry_delay=10.0, timeout=30.0)` is one frame over several samples:
 
 ```python
 df = aks.read_samples({
@@ -329,7 +327,7 @@ Evaluation: per chunk, each variation is recomputed only on the rows where it ch
 | `df.groupby(key).sum(column, weight=)`, `.count()` | `{key value: total}` |
 | `df.report(weight=)` | cutflow `[(filter name, entries, efficiency vs previous, cumulative efficiency)]`; `print(report)` shows a table |
 | `df.collect(columns)` | an awkward record array (or `df[["a", "b"]].collect()`) |
-| `df.to_root(path, columns, tree="Events", compression=)` | writes a TTree with uproot; value `{"files": [...], "entries": n}`. Collections are written as `nX` + `X_<field>`; `("Jet", ["pt", "eta"])` writes a collection with only those fields |
+| `df.to_root(path, columns, tree="Events", compression=)` | writes a TTree with `akstream.root` (compression: `"zstd:5"`, `("lz4", 4)`, `505`; default zlib 1); value `{"files": [...], "entries": n}`. Collections are written as `nX` + `X_<field>`; `("Jet", ["pt", "eta"])` writes a collection with only those fields |
 | `df.to_parquet(path, columns, row_group_entries=200_000, compression="auto", counters=True)` | the same rows and columns as `to_root`, written with pyarrow as a flat parquet file: plain columns as they are, a collection as `nX` (int32; `counters=False`: none) + `X_<field>` lists, one row group per `row_group_entries` rows; `aks.varied` as for `to_root` |
 | `aks.varied(df.to_root("out.root", cols))` | one file for every variation (as RDataFrame's Snapshot with `fIncludeVariations`, ROOT 6.40): the rows the selection keeps in the nominal or in at least one variation, in entry order. `col` is the nominal value on every row (also where only a variation selects it; a nominal value that cannot be computed there, e.g. `jets[:, 1]` with one nominal jet, is written as 0 with a warning). `col__<v>` (`"jes:up"` -> `col__jes_up`; a collection `X`: `nX__jes_up`, `X_<field>__jes_up`) only where variation v can change `col`: its value where v selects the row, 0 / empty elsewhere. `passed`: the nominal selection keeps the row; `passed__<v>` only for the variations that can change the selection (for the others it is `passed`). Read back, `X_<field>__<v>` form the collection `X__<v>`. The same with `to_parquet` |
 | `aks.varied(df.to_root("out/{tag}/f.root", cols))` | one file per variation in the same pass: `{variation}`, `{group}` and `{tag}` in the path (`"jet:jes_up"` -> group `jet`, tag `jes_up`; nominal = `"nominal"`) |
@@ -357,6 +355,28 @@ for i, c in enumerate(["mjj", "detajj", "ptll"]):
 `aks.Regular(n, lo, hi, convention="boost")` bins as boost-histogram; `convention="root"` as ROOT's `TAxis::FindBin`
 (the two can differ by one bin exactly at an edge).
 
+## ROOT files (`akstream.root`)
+
+Reading and writing in C++ (a port of rootrs; no ROOT, no uproot). `aks.root.open(url)[tree].arrays(names, start,
+stop)` reads branches (numpy for flat, awkward for jagged); `aks.root.recreate(path, compression=None)` writes a file:
+
+```python
+with aks.root.recreate("histos.root") as f:
+    f["h_mll"] = h                                  # a hist / boost-histogram object: TH1D / TH2D / TH3D, THnD beyond 3 axes
+    f["VBF/mjj/histo_DY"] = h2                      # directories made on the way
+    f.put("h", h, title="...", entries=n, thn=False)  # fEntries / title / THnD on request
+    f["h_np"] = np.histogram(x, bins=edges)         # numpy histograms (no flow bins)
+    f["h_raw"] = aks.root.Hist([(40, 0, 200), [0, 1, 2.5, 5]], values, variances)  # explicit, with or without flow
+    t = f.mktree("VBF/Events"); t.extend({...})      # trees in the same file
+```
+
+| | |
+|---|---|
+| axes | Regular (fXmin, fXmax), Integer, Boolean as regular; Variable and transformed Regular as fXbins (the exact edges); IntCategory / StrCategory as labelled bins (one label per bin, overflow in the overflow bin); a missing under- / overflow bin is 0 |
+| sumw2 | Weight storage writes fSumw2 = the variances; Double / Int64 storages write none (ROOT then uses sqrt(content)); Mean / WeightedMean (profiles) are refused |
+| statistics | fTsumw, fTsumw2, fTsumwx, ... as ROOT's `TH1::ResetStats` computes them from the bins (in-range bins at the bin centres); fEntries, unless given, as ResetStats sets it in ROOT 6.40: over every cell, (sum w)^2 / sum w^2 with fSumw2, sum w without; THnD: the same sums, none without errors (fTsumw2 = -1, as THnBase) |
+| format | the bytes ROOT 6.40 writes for the same histogram (tested byte for byte: TH1D / TH2D / TH3D / THnD, labels, variable edges, negative weights); ROOT, uproot and hadd read the files |
+
 ## Running
 
 ```python
@@ -368,11 +388,11 @@ result.value      # computes every result booked on the dataset that is not done
 |---|---|
 | `workers` | processes (spawned; the graph is sent with cloudpickle); chunks are split into contiguous tasks, results merged; files: one part per task |
 | `validate=k` | on the first `k` chunks, also evaluate every variation by brute force and check the histograms agree |
-| `exact` | refill every row of each varied histogram (bitwise equal to a full recomputation; the default differs by float summation order only, ~1e-14 relative) |
+| `exact` | fill each varied histogram with every row of its selection (nominal values where nothing changed): bitwise equal to a full recomputation; the default (nominal + a correction on the changed rows) differs by float summation order only, ~1e-14 relative |
 | `max_entries` | stop after this many entries |
 | `read_ahead` | read the next chunk in a background thread: `"auto"` (when at least two cores are available), an int, or 0 |
-| `engine` | `"fused"` (default) or `"delta"` (per-node deltas; always used with `exact=True`) |
-| `batch_rows`, `dense_fraction`, `cutoff` | tuning of the variation engine (see the docstring) |
+| `batch_rows` | stacking of the variations that replace the same branches (see the docstring) |
+| `fuse` | element-wise groups evaluated as one block program (default on; `AKSTREAM_FUSE=0` disables) |
 
 `aks.last_stats` holds timings of the last run (read, nominal, variations, rows recomputed).
 
@@ -400,8 +420,8 @@ on stacked float32 inputs. Both are treated as expensive: under a variation thei
 first and only the rows that really changed are recomputed.
 
 **Checks**: `aks.checked(value, condition, message)` is `value`, with `ValueError(message)` if `condition` fails on
-a row. `aks.checkpoint(e)` asks the engine to compare `e` with nominal under variations (rows that did not change are
-not propagated further).
+a row. `aks.checkpoint(e)` asks the engine to compare `e` with nominal under variations: what reads `e` is recomputed
+only on the rows where `e` changed (as before an expensive node).
 
 ## 4-vectors (`akstream.vector`)
 
@@ -421,7 +441,7 @@ py, pz, e; pt, eta, phi, mass when built from them), so it travels through selec
 Extra fields (`pdgId=`, `charge=`, ...) are kept as given (their own dtype; a scalar or a per-event value is repeated
 for each object of jagged vectors) and read as `v.pdgId`; a sum of vectors has none, and names a 4-vector already uses
 (`pt`, `mass`, `px`, `rapidity`, ...) are refused. The loops are C++ (see
-[internals](internals.md#the-c-extension-_hepcpp)) and follow the plain numpy formulas operation by operation.
+[internals](internals.md#the-c-extension-akstream_core)) and follow the plain numpy formulas operation by operation.
 
 ## HEP kernels (`akstream.hep`)
 
@@ -484,7 +504,7 @@ multiply-adds, ~1e-16 relative, invisible once stored as float.
 * **String columns** (planned). `df["x"] = "DY"` makes a constant column of text (pandas semantics; expressions
   belong in `define("x", "...")`), but nothing downstream handles text yet: `hist`, `to_root` and comparisons fail
   on it. The plan: string constants and per-event string columns as numpy `<U` arrays (comparisons such as
-  `df.sample == "DY"`), written by `to_root` as awkward strings (uproot writes those to a TTree), a string-category
+  `df.sample == "DY"`), written by `to_root` as awkward strings (TLeafC branches), a string-category
   axis for `df.hist` (`hist.axis.StrCategory`: a process or region axis; integer categories already work with
   `aks.IntCategory`), string keys in `groupby`, string branches
   read from files; for heavy per-event use, pandas-style categoricals (integer codes + labels).

@@ -86,12 +86,10 @@ def test_jagged_index(layout):
 DTYPES = [np.bool_, np.int8, np.int16, np.uint16, np.int32, np.float32, np.int64, np.uint64, np.float64]
 
 
-@pytest.fixture(params=["native", "numpy"])
-def kernels(request, monkeypatch):
-    """the C++ gathers of akstream._hep, or the numpy ones they replace."""
-    if request.param == "numpy":
-        monkeypatch.setattr(jagged, "_hep", None)
-    return request.param
+@pytest.fixture
+def kernels():
+    """the C++ gathers of akstream._core.hep (required: the numpy fallback paths are gone)."""
+    return "native"
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -135,12 +133,10 @@ def test_row_kernel_errors(kernels):
     assert list(jagged.repeat(objects, np.array([2, 0, 1]))) == [{"a": 1}, {"a": 1}, None]
 
 
-def test_row_any_matches_cumsum(monkeypatch):
+def test_row_any_matches_a_loop():
     from akstream import rows
     rng = np.random.default_rng(5)
     counts = rng.poisson(2, 500)
     flags = rng.random(counts.sum()) < 0.1
     got = rows._row_any(flags, counts)
-    monkeypatch.setattr(jagged, "_hep", None)
-    assert np.array_equal(got, rows._row_any(flags, counts))
     assert np.array_equal(got, [flags[s:s + c].any() for s, c in zip(np.r_[0, np.cumsum(counts)[:-1]], counts)])

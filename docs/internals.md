@@ -1,31 +1,45 @@
 # akstream internals: where the code is
 
-About 5,600 lines: 13 Python modules and one C++ file. Reading order for someone new: `frame.py` → `expr.py` →
-`graph.py` → `engine.py` → `execute.py` → `fused.py`; the others are leaves.
+About 9,000 lines of Python in 17 modules and 5,400 of C++ (one extension, `akstream._core`, plus the optional
+`akstream._xrootd`). The split: what runs per element or per byte is C++ (ROOT I/O and the codecs, histogram
+serialisation, the jagged gathers and 4-vector loops, the row-set merges, the fused-block interpreter); the graph,
+the planning and the variation engine are Python, which costs about 5 % of a run at the default chunk size (the rest is
+numpy, awkward and the C++ kernels). Reading order for someone new: `frame.py` → `expr.py` → `graph.py` →
+`engine.py` → `execute.py` → `fused.py`; the others are leaves.
 
 ## Map
 
 | file | lines | what it holds |
 |---|---|---|
 | **front end** | | |
-| `__init__.py` | 240 | `read_root`, `aks.<awkward function>` lazy wrappers (and field-wise ones on collections), `aks.apply`, `aks.onnx`, `aks.p4`, `aks.collins_soper`, `aks.delta_r`, `aks.checked`, `aks.checkpoint`, `aks.zip` |
-| `frame.py` | 715 | `Frame`: column lookup, `define` / `filter` / `eval` / `vary` / `apply` / `report` / result booking; the collection view (`FrameCollection`) and field assignment; the C++ → Python expression translation (`&&`, `!`, `? :`, double literals) |
-| `expr.py` | 299 | `Expr` (a lazy column: operators, numpy protocols), `Collection` (fields, masks, indices, `p4`), `call()` = node construction with hash-consing |
+| `__init__.py` | 410 | `read_root`, `aks.<awkward function>` lazy wrappers (and field-wise ones on collections), `aks.apply`, `aks.onnx`, `aks.p4`, `aks.collins_soper`, `aks.delta_r`, `aks.checked`, `aks.checkpoint`, `aks.zip` |
+| `frame.py` | 790 | `Frame`: column lookup, `define` / `filter` / `eval` / `vary` / `apply` / `report` / result booking; the collection view (`FrameCollection`) and field assignment; the C++ → Python expression translation (`&&`, `!`, `? :`, double literals) |
+| `expr.py` | 460 | `Expr` (a lazy column: operators, numpy protocols), `Collection` (fields, masks, indices, `p4`), `call()` = node construction with hash-consing |
+| `infer.py` | 90 | row masks vs object masks: an expression evaluated on zero-length inputs at booking time |
 | **graph and planning** | | |
-| `graph.py` | 194 | node kinds (`Source`, `Call`, `Take`, `Zip`), row spaces (a selection = a space with a mask), graph walks |
-| `engine.py` | 382 | `compute()`: the plan (affected nodes per variation, batches of variations, what can be freed), the chunk loop, workers, `aks.varied`, validation |
+| `graph.py` | 220 | node kinds (`Source`, `Call`, `Take`, `Zip`), row spaces (a selection = a space with a mask), graph walks |
+| `engine.py` | 650 | `compute()`: the plan (affected nodes per variation, batches of variations, what can be freed), the chunk loop, workers, `aks.varied`, validation (brute force; bit for bit in exact mode) |
 | **evaluation** | | |
-| `execute.py` | 649 | `ChunkContext` (nominal values of a chunk, row indices of each space, freeing), the per-node delta engine (`engine="delta"`, `exact=True`), `_apply` (calls the node function, with the jagged fast paths) |
-| `fused.py` | 808 | the default variation engine: phase 1 (rows that change), phase 2 (recompute on those rows, several variations stacked), the direct pass (dense variations), histogram and file corrections |
-| `rows.py` | 312 | row-id set operations and row-wise take / concat / combine / compare for numpy, awkward and dict values |
-| `jagged.py` | 218 | fast paths for the `var * number` layout: elementwise ops, masks, integer indices, row gathers, on the flat numpy contents (the gathers in C++) |
+| `execute.py` | 280 | `ChunkContext` (nominal values of a chunk, row indices of each space, freeing), `_apply` (calls the node function, with the jagged fast paths) |
+| `fused.py` | 910 | the variation engine: phase 1 (rows that change), phase 2 (recompute on those rows, several variations stacked within a memory budget), the direct pass (dense variations), histogram and file corrections, the exact fills |
+| `fuse.py` | 500 | element-wise groups of nodes rewritten into one block program (`_core.exec`) |
+| `rows.py` | 330 | row-id set operations and row-wise take / concat / combine / compare for numpy, awkward and dict values (`_core.rows`) |
+| `jagged.py` | 500 | fast paths for the `var * number` layout: elementwise ops, masks, integer indices, row gathers, `argsort` / `sum` / `any` / `all` / `num`, on the flat numpy contents (`_core.hep`) |
+| `layouts.py` | 40 | the awkward layouts the C++ paths take (list parts, plain numbers, the wrappers stripped), shared by `jagged`, `rows` and `root` |
 | **I/O and results** | | |
-| `io.py` | 721 | `Dataset` (files, schema, collections, friends), chunked reading with uproot (bulk + lazy branches, read-ahead), friend alignment checks; `ArraysDataset` (`aks.from_arrays`): the same interface over arrays in memory; `ParquetDataset` (`aks.read_parquet`): flat-ntuple parquet files with pyarrow (row groups decoded once) |
-| `results.py` | 1047 | histograms (own binning + boost-histogram fills), sums, group sums, cutflow, collect, `to_root` / `to_parquet` (one file per variation) |
+| `io.py` | 980 | `Dataset` (files, schema, collections, friends), chunked reading with `root.py` (bulk + lazy branches, read-ahead), friend alignment checks; `ArraysDataset` (`aks.from_arrays`): the same interface over arrays in memory; `ParquetDataset` (`aks.read_parquet`): flat-ntuple parquet files with pyarrow (row groups decoded once) |
+| `root.py` | 780 | `akstream.root`: `open` / `File` / `Directory` / `Tree`, `recreate` / `Writer` / `TreeWriter`, `Hist` (TH1/2/3, THnD read and write, `to_hist`) over `_core.io` |
+| `results.py` | 1030 | histograms (own binning + boost-histogram fills), sums, group sums, cutflow, collect, `to_root` / `to_parquet` (one file per variation) |
 | **physics kernels** | | |
-| `hep.py` | 256 | `akstream.hep`: jagged kernels (`nth`, `pick`, `count`, `per_event_sum`, `isolated`, `between`, `select_sort`, `max_mass_pair`, ...), lazy-aware |
-| `vector.py` | 263 | `akstream.vector`: `P4` (lazy mass / pt / eta / phi), `RootP4` (ROOT GenVector arithmetic), `add`, `collins_soper`, `delta_phi`, `delta_r` |
-| `_hep.cpp` | 742 | the C++ extension (below) |
+| `hep.py` | 430 | `akstream.hep`: jagged kernels (`nth`, `pick`, `count`, `per_event_sum`, `isolated`, `between`, `select_sort`, `max_mass_pair`, ...), lazy-aware |
+| `vector.py` | 330 | `akstream.vector`: `P4` (lazy mass / pt / eta / phi), `RootP4` (ROOT GenVector arithmetic), `add`, `collins_soper`, `delta_phi`, `delta_r` |
+| **C++** (below) | | |
+| `_core.cpp`, `cpp/common.h` | 40 | `akstream._core`: one submodule per source |
+| `cpp/io.cpp`, `cpp/rootio.h`, `cpp/sources.h`, `cpp/hist.h` | 3650 | `_core.io`, ROOT I/O (a port of rootrs): TFile / TKey / TDirectory, the TTree / TBranch / TLeaf streamers, TBasket planning and one-pass parallel decompression into numpy buffers, the codecs (zlib via libdeflate, LZMA, LZ4 + XXH64, ZSTD), the streamed TTree writer (one cluster per `extend`, TLeafC strings), TH1/TH2/TH3/THnD streaming (byte-identical to ROOT 6.40), string branches as Python str; sources: mmap (pages released after each read), plain HTTP (range GETs, keep-alive, redirects, per-request timeout), `root://` through `_xrootd` |
+| `_xrootd.cpp`, `cpp/remote_abi.h` | 130 | `akstream._xrootd`: XrdCl vector reads, handed to `_core.io` as a C table in a capsule (so `_core` never links XRootD) |
+| `cpp/hep.cpp` | 1265 | `_core.hep`: the event loops and gathers (table below) |
+| `cpp/rows.cpp` | 325 | `_core.rows`: merges over sorted row ids (member, difference, intersect, positions, union) and the comparisons with nominal |
+| `cpp/exec.cpp` | 265 | `_core.exec`: the fused-block interpreter, calling numpy's own ufunc inner loops block by block |
 
 ## How a run goes
 
@@ -49,9 +63,15 @@ The details that make it fast: expensive nodes (`aks.apply`, ONNX) recomputed on
 changed; rows that only enter or leave a selection keep their nominal values; variations replacing the same branches
 that change few rows are stacked into one phase-2 pass; jagged operations on the plain `var * number` layout run on flat numpy arrays.
 
-## The C++ extension (`_hep.cpp`)
+## The C++ extension (`akstream._core`)
 
-Ten event loops, the jagged-layout gathers, and the C math library elementwise, bound with pybind11. Every
+One nanobind extension built from `_core.cpp` and `cpp/{hep,exec,rows,io}.cpp`, one submodule each (`_core.hep`,
+`_core.exec`, `_core.rows`, `_core.io`); `cpp/common.h` holds what they share. Every source is compiled with the same
+flags (setup.py, or `./build.sh` for an in-place build): no fused multiply-add, no fast math, no builtin sin / cos /
+sincos. `akstream._xrootd` (root://) is a separate extension because it links the XRootD client.
+
+`_core.hep` has ten event loops, the jagged-layout gathers, and the C math library elementwise (argument
+conversions as the former pybind11 module's: array_t<T, c_style | forcecast>). Every
 kernel works on the flat contents of jagged arrays plus their int64 offsets, and repeats the numpy formulation it
 replaces operation by operation: the file is compiled without fused multiply-add (`-ffp-contract=off`) and without the
 sin + cos → sincos fusion, so results are bit-identical to the numpy code where numpy itself uses the C math library
@@ -78,7 +98,7 @@ functions, which a loop does not avoid.
 
 ## Tests
 
-`tests/` (281 tests, synthetic NanoAOD-like trees written in `conftest.py`): each feature against plain awkward /
+`tests/` (759 tests, synthetic NanoAOD-like trees written in `conftest.py`): each feature against plain awkward /
 numpy on the same data; variations against brute-force recomputation; the ROOT-compatibility tests against ROOT
 itself when it is importable (skipped otherwise). `test_collections.py` covers the collection API, `test_api.py` the
 chain API, `test_vector.py` 4-vectors and RDataFrame compatibility, `test_jagged.py` the fast paths, `test_conversions.py`

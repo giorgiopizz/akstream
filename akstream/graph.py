@@ -50,7 +50,7 @@ class Node:
         self.id = next(_ids)
         self.space = space
         self.variations = {}
-        self.cutoff = False  # compare with nominal after recomputation and drop the rows that did not change
+        self.checkpoint = False  # aks.checkpoint: compared with nominal under a variation, a boundary of recomputation
         self.expensive = False  # cut off its inputs before recomputing it (DNNs, user functions)
         # not one value per row of its space: an intermediate such as ak.flatten(x) (the objects of every row), only
         # used to compute row values again (ak.unflatten(..., counts)); never selected, compared or booked
@@ -154,7 +154,7 @@ class Zip(Node):
 
 def lift(node):
     """the node a selection's column is taken from (through Take nodes without variations of their own): consumers in
-    a selection can read it at their rows directly, sharing its variation deltas with every other selection."""
+    a selection can read it at their rows directly, sharing its varied values with every other selection."""
     while isinstance(node, Take) and not node.variations:
         node = node.parent
     return node

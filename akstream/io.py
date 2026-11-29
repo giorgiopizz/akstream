@@ -1,7 +1,8 @@
-"""Input: ROOT files with one TTree, read in chunks with uproot (or flat-ntuple parquet files, with pyarrow).
+"""Input: ROOT files with one TTree, read in chunks by akstream.root (C++; local files, http:// and root://), or
+flat-ntuple parquet files (with pyarrow).
 
-Per chunk, the branches the plan needs are read in two bulk calls per tree (flat branches as numpy, jagged ones as
-awkward). Anything touched lazily (a field of a materialised record) is read on demand and remembered, so that from the
+Per chunk, the branches the plan needs are read in one bulk call per tree (flat branches as numpy, jagged ones as
+awkward, every basket decompressed in one pass). Anything touched lazily (a field of a materialised record) is read on demand and remembered, so that from the
 next chunk on it is part of the bulk read too.
 
 Friend trees (as TTree::AddFriend): trees in other files with the same entries as the main one, entry by entry; their
@@ -13,8 +14,8 @@ retries it at the end (`retries` rounds, `retry_delay` seconds apart), then skip
 records {"file", "start", "stop", "error", "tree", "friends", "match"} (stop None: the whole file, which could not be
 opened); a list of them is a valid `files` argument: read_root(failed) processes exactly those chunks.
 
-Timeout: every uproot.open gets timeout= (seconds per request: an open, a stat, one vector read), so that a server that
-stops answering raises instead of hanging; uproot_options go to uproot.open as they are.
+Timeout: seconds per request to a server (an open, a stat, one vector read), so that a server that stops answering
+raises instead of hanging (root:// takes it in whole seconds, rounded up).
 
 Replicas: an entry of `files` that is a list holds alternative URLs of one file; the first names it (records, samples,
 friends, output parts). A failed open or read moves on to the next replica at once (no retry_delay) and a replica that
@@ -25,14 +26,13 @@ Collections: the jagged branches X_<field> of a common prefix X (NanoAOD's Jet_p
 when the tree has one; X_<field>__<v> (a file written with every variation) form the collection X__<v>.
 """
 import glob
-import math
 import os
 import re
 import threading
 
 import numpy as np
-import uproot
 
+from . import root as rootio
 from .graph import Space
 
 ENTRY = "rdfentry_"  # the pseudo-branch of the entry number (in its file)
@@ -123,13 +123,12 @@ class Dataset:
         return None
 
     def __init__(self, files, tree="Events", step=200_000, entry_start=0, entry_stop=None, threads=0, friends=None,
-                 rdf_compatible=False, remote_strategy=0, retries=3, retry_delay=10.0, timeout=30.0,
-                 uproot_options=None):
+                 rdf_compatible=False, remote_strategy=0, retries=3, retry_delay=10.0, timeout=30.0):
         if remote_strategy not in STRATEGIES:
             raise ValueError(f"remote_strategy: 0 / 'raise', 1 / 'skip' or 2 / 'retry', not {remote_strategy!r}")
         self.remote_strategy = STRATEGIES[remote_strategy]
         self.retries, self.retry_delay = int(retries), float(retry_delay)
-        self._set_options(timeout, uproot_options)
+        self._set_options(timeout)
         self._ranges = {}  # file -> [(start, stop or None)]: only these entries (files given as failed-chunk records)
         if _is_records(files):
             files, tree, friends = self._from_records(files, tree, friends)
@@ -188,17 +187,10 @@ class Dataset:
                                      f"the main tree")
         self.collections, self.counters = self._collections()
 
-    def _set_options(self, timeout, uproot_options):
+    def _set_options(self, timeout):
         self.timeout = None if timeout is None else float(timeout)
-        self.uproot_options = dict(uproot_options or {})
-        if "timeout" in self.uproot_options:
-            raise ValueError("uproot_options: give the timeout once, as read_root(timeout=...) / read_samples(timeout=...)")
-
-    def _open_kwargs(self):
-        kw = dict(self.uproot_options)
-        if self.timeout is not None:  # None: uproot's own default (no key: older uproot hands it to fsspec as is)
-            kw["timeout"] = max(1, math.ceil(self.timeout))  # whole seconds: the XRootD client takes an int only
-        return kw
+        if self.timeout is not None and not self.timeout > 0:
+            raise ValueError(f"timeout={timeout!r}: seconds per request (> 0), or None for no limit")
 
     def note_timeout(self, err):
         """the hint for a timed-out request, once, on the exception (its notes are part of the error records)."""
@@ -210,7 +202,7 @@ class Dataset:
                      f"with read_root(timeout=...) / read_samples(timeout=...) for a slow link, timeout=None for none")
 
     def _open_tree(self, path, tree, entries=None):
-        """(uproot file, TTree `tree`) of the file `path`: its replica in use first, then the others (an open that fails
+        """(file, TTree `tree`) of the file `path` (akstream.root): its replica in use first, then the others (an open that fails
         moves on to the next one at once; the one that opens stays in use). `entries`: the entries the file has (counted
         on a replica before): another number raises ReplicaMismatch."""
         urls = self.replicas.get(path, [path])
@@ -219,7 +211,7 @@ class Dataset:
         for i in range(len(urls)):
             k = (first + i) % len(urls)
             try:
-                f = uproot.open(urls[k], **self._open_kwargs())
+                f = rootio.open(urls[k], timeout=self.timeout)
                 t = f[tree]
             except Exception as err:  # noqa: BLE001 (any open error: the next replica)
                 self.note_timeout(err)
@@ -249,11 +241,9 @@ class Dataset:
         for name in t.keys():
             if name in self.branches:
                 raise ValueError(f"branch {name} of friend tree {friend} is also in {self.source_tree.get(name, self.tree)}")
-            interp = t[name].interpretation
-            jagged = isinstance(interp, uproot.interpretation.jagged.AsJagged)
-            self.branches[name] = jagged
-            inner = interp.content if jagged else interp
-            self.dtypes[name] = getattr(inner, "to_dtype", None)
+            dtype = t.dtype(name)  # None: not readable (an error when read); "string": one str per row
+            self.branches[name] = t.is_jagged(name) and dtype != "string"
+            self.dtypes[name] = dtype if isinstance(dtype, np.dtype) else None
             if friend is not None:
                 self.source_tree[name] = friend
 
@@ -276,7 +266,7 @@ class Dataset:
 
     def chunks(self):
         """[(file, start, stop)] over every file, `step` entries each (the global entry range applied to the first
-        file only when there is one file, as uproot.iterate; only the given ranges for failed-chunk records). A file
+        file only when there is one file; only the given ranges for failed-chunk records). A file
         that cannot be opened: raised (remote_strategy 0), or retried (2) and recorded in open_failures."""
         out = []
         failed = {r["file"] for r in self.open_failures}
@@ -386,9 +376,6 @@ class Reader:
         self.lazy_reads = set()
         self._lock = threading.Lock()
         self._open = {}  # path -> (file or None, tree), at most two
-        self._executor = None
-        if dataset.threads:
-            self._executor = uproot.ThreadPoolExecutor(max_workers=dataset.threads)
 
     def open(self, path, friend=None):
         """the TTree of main file `path`, or of its friend tree `friend`."""
@@ -462,24 +449,17 @@ class Reader:
                 out[b] = np.full(stop - start, consts[b], dtype=ds.dtypes[b])
             elif b != ENTRY:
                 by_tree.setdefault(ds.source_tree.get(b), []).append(b)
-        kw = {}
-        if self._executor is not None:
-            kw = dict(decompression_executor=self._executor, interpretation_executor=self._executor)
         for friend, names in by_tree.items():
             t = tree if friend is None else self.open(path, friend)
-            present = set(t.keys())
-            missing = [b for b in names if b not in present]
+            missing = [b for b in names if b not in t]
             if missing and ds.lenient:  # another sample's branch: an error only if this chunk needs it (Chunk.get)
-                names = [b for b in names if b in present]
+                names = [b for b in names if b in t]
             elif missing:
                 raise KeyError(f"{path}: branches not in the tree {friend or ds.tree}: {missing[:10]}")
-            flat = [b for b in names if not ds.branches.get(b, False)]
-            jagged = [b for b in names if ds.branches.get(b, False)]
             try:
-                if flat:
-                    out.update(t.arrays(flat, entry_start=start, entry_stop=stop, library="np", how=dict, **kw))
-                if jagged:
-                    out.update(t.arrays(jagged, entry_start=start, entry_stop=stop, library="ak", how=dict, **kw))
+                if names:
+                    for b, a in t.arrays(names, entry_start=start, entry_stop=stop, threads=ds.threads).items():
+                        out[b] = _strings(a) if t.dtype(b) == "string" else a
             except Exception as err:  # noqa: BLE001 (any read error: Reader.read tries the next replica)
                 raise _FailedRead(err, friend) from err
         chunk = Chunk(self, path, tree, start, stop, out)
@@ -487,6 +467,15 @@ class Reader:
             if friend is not None:
                 chunk.check_friend(friend)
         return chunk
+
+
+def _strings(a):
+    """a string branch as one Python str per row (a numpy object array), built in C++ from its offsets and chars."""
+    from ._core import io as _root
+    layout = a.layout
+    out = np.empty(len(a), dtype=object)
+    out[:] = _root.strings(np.asarray(layout.offsets, dtype=np.int64), np.asarray(layout.content.data))
+    return out
 
 
 class ReadAhead:
@@ -552,11 +541,13 @@ class Chunk:
             else:
                 friend = ds.source_tree.get(branch)
                 t = self.tree if friend is None else self.reader.open(self.path, friend)
-                if ds.lenient and branch not in t.keys():
+                if ds.lenient and branch not in t:
                     raise KeyError(f"branch {branch!r} is not in the files of sample {ds.sample_of(self.path)!r}: give "
                                    f"it as a constant of that sample in read_samples ({{{branch!r}: value}}): it is "
                                    f"read on every chunk that needs it, a selection does not avoid the read")
-                a = t[branch].array(entry_start=self.start, entry_stop=self.stop, library="ak" if jagged else "np")
+                a = t.array(branch, entry_start=self.start, entry_stop=self.stop, threads=ds.threads)
+                if t.dtype(branch) == "string":
+                    a = _strings(a)
             self.arrays[branch] = a
             self.reader.add_branch(branch)
             friend = ds.source_tree.get(branch)
@@ -579,7 +570,7 @@ class SamplesDataset(Dataset):
     lenient = True
 
     def __init__(self, samples, tree="Events", step=200_000, threads=0, rdf_compatible=False, remote_strategy=0,
-                 retries=3, retry_delay=10.0, timeout=30.0, uproot_options=None):
+                 retries=3, retry_delay=10.0, timeout=30.0):
         if not isinstance(samples, dict) or not samples:
             raise ValueError("read_samples: a non-empty dict {name: {'files': ..., constants...}}")
         self.sample_names = [str(n) for n in samples]
@@ -599,7 +590,7 @@ class SamplesDataset(Dataset):
                                 f"booleans only")
             child = Dataset(spec["files"], spec.get("tree", tree), spec.get("step", step), threads=threads,
                             rdf_compatible=rdf_compatible, remote_strategy=remote_strategy, retries=retries,
-                            retry_delay=retry_delay, timeout=timeout, uproot_options=uproot_options)
+                            retry_delay=retry_delay, timeout=timeout)
             for p in child.files:
                 if p in self._sample_of:
                     raise ValueError(f"read_samples: {p} is in samples {self._sample_of[p]!r} and {name!r}")
@@ -629,7 +620,7 @@ class SamplesDataset(Dataset):
         self.tree = tree
         self.rdf_compatible = rdf_compatible
         self.remote_strategy, self.retries, self.retry_delay = first.remote_strategy, first.retries, first.retry_delay
-        self._set_options(timeout, uproot_options)
+        self._set_options(timeout)
         self.replicas = {p: urls for c in self.children.values() for p, urls in c.replicas.items()}
         self.replica_index = {}
         self._ranges = {}

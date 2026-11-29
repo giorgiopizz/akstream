@@ -5,7 +5,8 @@ that worker processes fill their own states and the parent merges them.
 
 Histograms (and sums / counts, histograms without axes) are filled with numpy bincount on a flat bin index. Varied
 histograms are corrected per chunk: correction += fill(varied values of changed rows) - fill(nominal values of the
-same rows), and varied = nominal + correction at the end. A bin with no entry in the variation is set to exactly 0.
+same rows), and varied = nominal + correction at the end; a bin with no entry in the variation is set to exactly 0. In
+exact mode a varied histogram is instead filled with every row of its selection ("direct"), as a full recomputation.
 """
 import functools
 
@@ -239,9 +240,6 @@ class Result:
     def fill(self, state, ctx):
         raise NotImplementedError
 
-    def fill_variation(self, state, vctx):
-        raise NotImplementedError(f"{type(self).__name__} has no variations")
-
     def end_chunk(self, state):
         pass
 
@@ -264,32 +262,6 @@ class Result:
         self._value, self._done = value, True
         if self in self.dataset.booked:
             self.dataset.booked.remove(self)
-
-
-def _varied_ids(vctx, sd):
-    return sd.ids if sd.ids is not None else np.arange(vctx.ctx.n)
-
-
-def _bincount_sel(size, bins, sel):
-    """the accumulator of the entries `sel` (None: all) of a binned set of rows."""
-    index, weight = bins
-    if sel is not None:
-        index = index[sel]
-        weight = weight[sel] if weight is not None else None
-    acc = Acc(size)
-    acc.count += np.bincount(index, minlength=size)
-    if weight is None:
-        acc.sumw += acc.count
-        acc.sumw2 += acc.count
-    else:
-        acc.sumw += np.bincount(index, weights=weight, minlength=size)
-        acc.sumw2 += np.bincount(index, weights=weight * weight, minlength=size)
-    return acc
-
-
-def _varied_rows(vctx, node, space, sd):
-    """values of `node` on the varied rows of `space` (node's own space or a descendant selection)."""
-    return vctx.on_rows(node, space, sd)
 
 
 def _boost_axis(a):
@@ -481,170 +453,6 @@ class Hist(Result):
         acc = self._fill_with(lambda node: ctx.value_at(node, self.space), ctx.size(self.space))
         state["chunk"] = acc
         state["nominal"].add(acc)
-
-    def fill_variation(self, state, vctx):
-        Hist.fill_variation_group([self], {id(self): state}, vctx)
-
-    @staticmethod
-    def fill_variation_group(hists, states, vctx):
-        """the variation of histograms on the same selection with the same weight. Sparse: correction = -nominal
-        +varied on the changed rows (computed once for the group); dense (or exact mode): every row refilled."""
-        first = hists[0]
-        v, space, ctx = vctx.variation, first.space, vctx.ctx
-        sd = vctx.space(space)
-        nodes = list({n.id: n for h in hists for n in h.nodes()}.values())
-        deltas = [vctx.delta(n) for n in nodes]
-        unchanged = sd.trivial and all(d.clean for d in deltas)
-        if vctx.exact:
-            for h in hists:
-                st = states[id(h)]
-                direct = st["direct"].get(v)
-                if direct is None:
-                    direct = st["direct"][v] = Acc(h.size)
-                if unchanged:
-                    direct.add(st["chunk"])
-                else:
-                    direct.add(h._fill_with(lambda node: _varied_rows(vctx, node, space, sd), sd.size()))
-            return
-        if unchanged:
-            return
-        corrs = []
-        for h in hists:
-            st = states[id(h)]
-            c = st["corr"].get(v)
-            if c is None:
-                c = st["corr"][v] = Acc(h.size)
-            corrs.append(c)
-        dense = any(d.full for d in deltas) or sd.size() == 0
-        if not dense:
-            changed = R.union(*[d.ids for d in deltas])
-            if len(changed) and not space.is_root:  # the parent columns' changes on this selection's varied rows
-                inside = ctx.is_row(space, changed)
-                if len(sd.removed):
-                    inside &= ~R.member(changed, sd.removed)
-                if len(sd.added):
-                    inside |= R.member(changed, sd.added)
-                changed = changed[inside]
-            changed = R.union(changed, sd.removed, sd.added)
-            dense = len(changed) > vctx.dense_fraction * max(sd.size(), 1)
-        if dense:
-            for h, c in zip(hists, corrs):
-                c.add(h._fill_with(lambda node: _varied_rows(vctx, node, space, sd), sd.size()))
-                c.add(states[id(h)]["chunk"], -1)
-            return
-        old = changed[ctx.is_row(space, changed)] if not space.is_root else changed
-        new = R.difference(changed, sd.removed)
-        cache = {}
-
-        def nominal(node):
-            k = ("old", node.id)
-            if k not in cache:
-                cache[k] = R.take(ctx.value(node), ctx.positions(node.space, old))
-            return cache[k]
-
-        def varied(node):
-            k = ("new", node.id)
-            if k not in cache:
-                cache[k] = vctx.gather(node, new)
-            return cache[k]
-
-        for h, c in zip(hists, corrs):
-            if len(old):
-                c.add(h._fill_with(nominal, len(old)), -1)
-            if len(new):
-                c.add(h._fill_with(varied, len(new)))
-
-    @staticmethod
-    def fill_variation_shared(hists, states, vctx):
-        """the variation of every histogram with the same weight (any selection, any columns). Per selection: either
-        -nominal +varied on its changed rows, or (when fewer rows) all its varied rows minus its nominal chunk fill. The
-        changed rows are found once per selection, every column is gathered once on the union of the rows needed, the
-        bins once per (columns, axes), then one bincount per histogram."""
-        v, ctx = vctx.variation, vctx.ctx
-        jagged = [h for h in hists if not all(isinstance(ctx.value(n), np.ndarray) for n in h.nodes())]
-        if jagged:  # jagged columns: per selection
-            by_space = {}
-            for h in jagged:
-                by_space.setdefault(h.space.id, []).append(h)
-            for group in by_space.values():
-                Hist.fill_variation_group(group, states, vctx)
-            hists = [h for h in hists if h not in jagged]
-            if not hists:
-                return
-        nodes = list({n.id: n for h in hists for n in h.nodes()}.values())
-        deltas = {n.id: vctx.delta(n) for n in nodes}
-        plans = {}  # space id -> (old rows or None = subtract the chunk fill, new rows), or False: unchanged
-
-        def plan(h):
-            p = plans.get(h.space.id)
-            if p is not None:
-                return p
-            sd = vctx.space(h.space)
-            ds = [deltas[n.id] for n in h.nodes()]
-            any_full = any(d.full for d in ds)
-            base = R.union(*[d.ids for d in ds if not d.full])
-            if vctx.exact:
-                p = False if (sd.trivial and not any_full and not len(base)) else (R.EMPTY, _varied_ids(vctx, sd))
-            elif sd.trivial and not any_full and not len(base):
-                p = False
-            elif any_full:
-                p = (None, _varied_ids(vctx, sd))
-            else:
-                changed = R.union(vctx.restrict(base, h.space, sd), sd.removed, sd.added)
-                if not len(changed):
-                    p = False
-                else:
-                    old = changed[ctx.is_row(h.space, changed)] if not h.space.is_root else changed
-                    new = R.difference(changed, sd.removed)
-                    all_rows = _varied_ids(vctx, sd)
-                    p = (None, all_rows) if len(all_rows) <= len(old) + len(new) else (old, new)
-            plans[h.space.id] = p
-            return p
-
-        todo = []
-        for h in hists:
-            st = states[id(h)]
-            p = plan(h)
-            kind = "direct" if vctx.exact else "corr"
-            if p is False:
-                if vctx.exact:
-                    acc = st["direct"].setdefault(v, Acc(h.size))
-                    acc.add(st["chunk"])
-                continue
-            acc = st[kind].get(v)
-            if acc is None:
-                acc = st[kind][v] = Acc(h.size)
-            todo.append((h, p, acc))
-        if not todo:
-            return
-        all_old = R.union(*[p[0] for _, p, _ in todo if p[0] is not None])
-        all_new = R.union(*[p[1] for _, p, _ in todo])
-        old_vals = {n.id: R.take(ctx.value(n), ctx.positions(n.space, all_old)) for n in nodes} if len(all_old) else {}
-        new_vals = {n.id: vctx.gather(n, all_new) for n in nodes} if len(all_new) else {}
-        bins, sels = {}, {}
-
-        def binned(h, which, values, all_rows, rows):
-            k = (which, tuple(c.id for c in h.columns), h.weight.id if h.weight is not None else None,
-                 tuple(id(a) for a in h.axes))
-            b = bins.get(k)
-            if b is None:
-                b = bins[k] = _fill_arrays(h.axes, [values[c.id] for c in h.columns],
-                                           values[h.weight.id] if h.weight is not None else None)
-            sk = (which, h.space.id)
-            sel = sels.get(sk)
-            if sel is None:
-                sel = sels[sk] = None if len(rows) == len(all_rows) else np.searchsorted(all_rows, rows)
-            return b, sel
-
-        for h, (old, new), acc in todo:
-            if old is None:
-                acc.add(states[id(h)]["chunk"], -1)
-            elif len(old):
-                b, sel = binned(h, "old", old_vals, all_old, old)
-                acc.add(_bincount_sel(h.size, b, sel), -1)
-            if len(new):
-                b, sel = binned(h, "new", new_vals, all_new, new)
-                acc.add(_bincount_sel(h.size, b, sel))
 
     def merge(self, a, b):
         a["nominal"].add(b["nominal"])
@@ -849,8 +657,8 @@ def _concat(parts):
 
 
 class ToRoot(Result):
-    """write columns to a ROOT TTree with uproot (collections as nX + X_field branches; ("X", [fields]) writes a
-    collection with only those fields).
+    """write columns to a ROOT TTree with akstream.root (collections as nX + X_field branches; ("X", [fields]) writes a
+    collection with only those fields; strings as TLeafC).
 
     With aks.varied(...) and a plain path: one file for every variation, as RDataFrame's Snapshot with
     fIncludeVariations. Its rows are those of the selection in the nominal or in at least one variation, in entry order:
@@ -961,9 +769,6 @@ class ToRoot(Result):
             if self.merged:
                 state["ctx"] = ctx  # the nominal values of the rows only a variation selects are computed at the end
 
-    def fill_variation(self, state, vctx):
-        raise NotImplementedError("a varied to_root needs the fused engine (compute(exact=False, engine='fused'))")
-
     # ------------------------------------------------------------ variations
     def record_variation(self, state, variation, changed, ids, values, replace_all=False):
         """the rows `ids` (root ids, sorted) of this chunk's varied selection with their varied values, computed for the
@@ -1048,17 +853,14 @@ class ToRoot(Result):
         w = self._writer(state, variation)
         if not w["buffer"]:
             return
-        import uproot
+        from . import root
         data = self._branches(w["buffer"])
         if w["file"] is None:
             path = self._file_path(variation, state["part"], state.get("sample"))
-            kw = {} if self.compression is None else {"compression": self.compression}
-            w["file"] = uproot.recreate(path, **kw)
+            w["file"] = w["tree"] = root.TreeWriter(path, self.tree, self.compression, field_name=_field_name)
             w["path"] = path
-            types = {k: (v.type.content if isinstance(v, ak.Array) else v.dtype) for k, v in data.items()}
-            w["tree"] = w["file"].mktree(self.tree, types, field_name=_field_name)
-        if w["buffered"]:
-            w["tree"].extend(data)
+        if w["buffered"] or not w["file"].entries:
+            w["tree"].extend(data)  # zero rows: the first extend still types the branches
         w["entries"] += w["buffered"]
         w["buffer"], w["buffered"] = [], 0
 

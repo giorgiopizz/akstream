@@ -91,7 +91,7 @@ def test_libm_kernels_are_the_c_library():
     versions on AVX-512 are not), keeping the shape."""
     import ctypes
     import ctypes.util
-    from akstream import _hep
+    from akstream._core import hep as _hep
     libm = ctypes.CDLL(ctypes.util.find_library("m"))  # the C library itself (Python's math.hypot is CPython's own)
     rng = np.random.default_rng(3)
     x, y = rng.normal(0, 4, (40, 50)), rng.normal(0, 4, (40, 50))

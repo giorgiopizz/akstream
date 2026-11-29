@@ -3,10 +3,11 @@
 Plan (once per compute):
   - the nodes every result needs, and the branches to read in bulk (fields of materialised records are read lazily);
   - the variations each varied result needs, and for each variation the nodes downstream of the varied ones.
-Per chunk: read, fill nominal, then for each variation build a VariationContext (deltas) and fill the varied results.
+Per chunk: read, fill nominal, then each variation (fused.py): the rows where its inputs change, the affected nodes
+recomputed on those rows only, its results corrected there (exact mode: refilled with every row).
 
 compute(..., validate=k) also evaluates every variation by brute force (all affected nodes recomputed on all rows)
-on the first k chunks and checks that the delta evaluation gives the same histograms.
+on the first k chunks and checks that the engine gives the same histograms (exact mode: bit for bit).
 """
 import time
 from collections import defaultdict
@@ -16,7 +17,7 @@ import operator
 import numpy as np
 
 from . import fused
-from .execute import ChunkContext, VariationContext
+from .execute import ChunkContext
 from .graph import Call, Node, Scalar, Source, Take, Zip, walk
 from .io import ENTRY, SAMPLE, ReadAhead, ReplicaMismatch, error_text
 
@@ -114,21 +115,6 @@ class Plan:
                 self.batches.append(by_key[k])
             else:
                 self.batches.append([v])
-        # histograms with the same weight are corrected together (shared changed rows, gathers and bins)
-        self.groups = {}
-        for v in self.variations:
-            groups, by_key = [], {}
-            for r in self.varied_results[v]:
-                if hasattr(r, "fill_variation_shared") and r.axes:
-                    # same columns, weight and binning (any selection): one gather + binning for all of them
-                    k = r.weight.id if r.weight is not None else None
-                    if k not in by_key:
-                        by_key[k] = []
-                        groups.append(by_key[k])
-                    by_key[k].append(r)
-                else:
-                    groups.append(r)
-            self.groups[v] = groups
         self.prefetch = sorted(_bulk_sources(nominal + alt_nodes))
         # the nominal pass frees an intermediate after its last consumer, unless a variation reads its nominal value
         # (a value freed by mistake is only recomputed when asked for)
@@ -316,40 +302,24 @@ def _process_chunk(plan, chunk, states, opts, stats, validated, t0):
 
 
 def _run_batch(plan, ctx, batch, states, opts, stats):
-    if opts["engine"] == "fused" and not opts["exact"] and len(batch) > 1:
+    """the variations of a batch (they replace the same branches): stacked passes, or one by one in exact mode."""
+    if not opts["exact"] and len(batch) > 1:
         fused.run_batch(plan, ctx, batch, states, opts, stats)
         return
     for v in batch:
-        _run_variation(plan, ctx, v, states, opts, stats)
-
-
-def _run_variation(plan, ctx, v, states, opts, stats):
-    """one variation of one chunk: the fused sub-chunk pass (default), or the per-node delta engine (exact mode,
-    engine="delta")."""
-    if opts["engine"] == "fused" and not opts["exact"]:
         fused.run_variation(plan, ctx, v, states, opts, stats)
-        return
-    vctx = VariationContext(ctx, v, plan.affected[v], opts["dense_fraction"], opts["cutoff"] == "all", opts["exact"])
-    for group in plan.groups[v]:
-        if isinstance(group, list):
-            group[0].fill_variation_shared(group, states, vctx)
-        else:
-            group.fill_variation(states[id(group)], vctx)
-    stats["recomputed_rows"] += vctx.stats["recomputed_rows"]
-    stats["dense_nodes"] += vctx.stats["dense_nodes"]
-    stats["sparse_nodes"] += vctx.stats["sparse_nodes"]
 
 
 def _validate_batch(plan, chunk, ctx, batch, opts):
     """brute force: every node recomputed with each variation's substitutions; each varied histogram filled from it
-    must equal nominal chunk + this chunk's correction from the engine in use (batched or not)."""
+    must equal nominal chunk + this chunk's correction (batched or not), or in exact mode the exact fill, bit for bit."""
     hists = list({id(r): r for v in batch for r in plan.varied_results[v] if hasattr(r, "_acc")}.values())
     states = {}
     for r in hists:
         st = r.init_state()
         st["chunk"] = r._fill_with(lambda node: ctx.value_at(node, r.space), ctx.size(r.space))
         states[id(r)] = st
-    _run_batch(plan, ctx, batch, states, dict(opts, exact=False), defaultdict(float))
+    _run_batch(plan, ctx, batch, states, opts, defaultdict(float))
     for v in batch:
         _check_variation(plan, chunk, ctx, v, opts, [r for r in hists if r in plan.varied_results[v]], states)
 
@@ -359,6 +329,15 @@ def _check_variation(plan, chunk, ctx, v, opts, hists, states):
     for r in hists:
         expected = r._fill_with(lambda node: brute.value_at(node, r.space), brute.size(r.space))
         state = states[id(r)]
+        if opts["exact"]:  # the exact fill is the brute-force fill, bit for bit
+            got = state["direct"][v]
+            if not all(np.array_equal(getattr(got, k), getattr(expected, k)) for k in ("sumw", "sumw2", "count")):
+                bad = np.flatnonzero((got.sumw != expected.sumw) | (got.sumw2 != expected.sumw2) |
+                                     (got.count != expected.count))
+                raise AssertionError(f"variation {v} (exact mode) differs from brute force in {type(r).__name__} "
+                                     f"{getattr(r, 'name', '')} bins {bad[:10].tolist()}: got {got.sumw[bad[:5]].tolist()} "
+                                     f"expected {expected.sumw[bad[:5]].tolist()}")
+            continue
         got = state["chunk"].sumw + (state["corr"][v].sumw if v in state["corr"] else 0)
         got_count = state["chunk"].count + (state["corr"][v].count if v in state["corr"] else 0)
         scale = max(1.0, float(np.abs(expected.sumw).max()) if len(expected.sumw) else 1.0)
@@ -366,7 +345,7 @@ def _check_variation(plan, chunk, ctx, v, opts, hists, states):
                                                                              atol=1e-9 * scale):
             bad = np.flatnonzero(~np.isclose(got, expected.sumw, rtol=1e-9, atol=1e-9 * scale) |
                                  (got_count != expected.count))
-            raise AssertionError(f"variation {v} ({opts['engine']} engine) differs from brute force in "
+            raise AssertionError(f"variation {v} differs from brute force in "
                                  f"{type(r).__name__} {getattr(r, 'name', '')} bins {bad[:10].tolist()}: "
                                  f"got {got[bad[:5]].tolist()} expected {expected.sumw[bad[:5]].tolist()}")
 
@@ -549,37 +528,58 @@ def _resolve_scalars(results, opts):
     return results + extra
 
 
-def compute(*results, workers=1, validate=0, exact=False, dense_fraction=0.25, cutoff="auto", max_entries=None,
-            tasks_per_worker=4, engine="fused", batch_rows=None, read_ahead="auto"):
+def compute(*results, workers=1, validate=0, exact=False, max_entries=None, tasks_per_worker=4, batch_rows=None,
+            read_ahead="auto", fuse=None):
     """run one pass for every result and return their values (also stored in result.value).
 
     workers         processes (spawned; the graph is sent with cloudpickle); chunks are split in contiguous tasks
-    validate        brute-force check of every variation on the first `validate` chunks
-    exact           varied histograms refilled on every row (bitwise equal to a full recomputation)
-    dense_fraction  above this fraction of changed rows a node is recomputed on every row
-    cutoff          "auto": compare with nominal before expensive nodes and after collection selections; "all": after
-                    every node
+    validate        brute-force check of every variation on the first `validate` chunks (exact mode: bit for bit)
+    exact           varied histograms filled with every row of their selection (the nominal values where the variation
+                    changes nothing): bitwise equal to a full recomputation; otherwise nominal + a correction on the
+                    rows that change (equal up to the float summation order)
     max_entries     stop after this many entries (head / quick tests)
-    engine          "fused": each variation on one sub-chunk of the rows that change (default); "delta": per-node
-                    deltas (always used with exact=True)
     read_ahead      chunks read in a background thread ahead of the one being processed: "auto" (one, when the process
                     may use at least two cores), an int, or 0 (sequential)
 
     Chunks that could not be read (read_root(remote_strategy=1 or 2)) are listed in aks.last_failed after the run.
     batch_rows      fused: variations replacing the same branches run their sub-chunks stacked, up to this many rows
-                    per pass; 1 disables the stacking. Default: half the chunk size (same memory as unstacked), and
-                    only the variations that change at most 5 % of the chunk's rows are stacked
+                    per pass; 1 disables the stacking. Default: half the chunk size, only the variations that change at
+                    most 5 % of the chunk's rows; a pending variation keeps its phase-1 values on its changed rows only,
+                    and a batch runs early past AKSTREAM_STACK_BYTES (256 MB) of them
+    fuse            element-wise groups of nodes evaluated as one block program (fuse.py); default: on, unless
+                    AKSTREAM_FUSE=0
     """
     flat = []
     for r in results:
         flat.extend(r if isinstance(r, (list, tuple)) else [r])
     requested = list(flat)
-    flat = _resolve_scalars(flat, dict(workers=workers, validate=validate, exact=exact, dense_fraction=dense_fraction,
-                                       cutoff=cutoff, max_entries=max_entries, tasks_per_worker=tasks_per_worker,
-                                       engine=engine, batch_rows=batch_rows, read_ahead=read_ahead))
+    flat = _resolve_scalars(flat, dict(workers=workers, validate=validate, exact=exact, max_entries=max_entries,
+                                       tasks_per_worker=tasks_per_worker, batch_rows=batch_rows,
+                                       read_ahead=read_ahead))
     if not flat:  # everything computed by the passes of the sums
         return [r._value for r in requested]
     plan = Plan(flat)
+    if fuse is None:
+        import os
+        fuse = os.environ.get("AKSTREAM_FUSE", "1") != "0"
+    restore = None
+    if fuse:
+        from . import fuse as _fuse
+        restore = _fuse.rewrite(plan, flat)
+        if restore is not None:
+            plan = Plan(flat)  # the plan of the rewritten graph
+    try:
+        out = _run_plan(plan, requested, workers, validate, exact, max_entries, tasks_per_worker, batch_rows,
+                        read_ahead)
+        if restore is not None:
+            last_stats.update({f"fuse_{k}": v for k, v in _fuse.last_rewrite.items()})
+        return out
+    finally:
+        if restore is not None:
+            restore()
+
+
+def _run_plan(plan, requested, workers, validate, exact, max_entries, tasks_per_worker, batch_rows, read_ahead):
     chunks = plan.dataset.chunks()
     if max_entries is not None:
         kept, total = [], 0
@@ -590,10 +590,7 @@ def compute(*results, workers=1, validate=0, exact=False, dense_fraction=0.25, c
             kept.append((path, s, e))
             total += e - s
         chunks = kept
-    if engine not in ("fused", "delta"):
-        raise ValueError("engine: 'fused' or 'delta'")
-    opts = dict(validate=validate, exact=exact, dense_fraction=dense_fraction, cutoff=cutoff, engine=engine,
-                batch_rows=batch_rows, read_ahead=read_ahead)
+    opts = dict(validate=validate, exact=exact, batch_rows=batch_rows, read_ahead=read_ahead)
     t0 = time.perf_counter()
     if workers <= 1 or len(chunks) <= 1:
         states, stats = _run_chunks(plan, chunks, opts)

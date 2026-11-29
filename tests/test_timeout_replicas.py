@@ -1,5 +1,6 @@
-"""read_root(timeout=...): a server that stops answering raises (and remote_strategy applies) instead of hanging;
-uproot_options; replica lists (failover at open and at read, sticky, records, entry-count mismatch)."""
+"""read_root(timeout=...): a server that stops answering raises (and remote_strategy applies) instead of hanging,
+through akstream.root's HTTP source (also in worker processes); replica lists (failover at open and at read, sticky,
+records, entry-count mismatch)."""
 import http.server
 import os
 import threading
@@ -14,7 +15,7 @@ from test_read_failures import _corrupt_basket, _full, _write
 
 
 class _Server:
-    """a local HTTP server of ROOT files (single-range GETs, as uproot / fsspec ask). stall(name, offset, once): the
+    """a local HTTP server of ROOT files (single-range GETs, as akstream.root asks). stall(name, offset, once): the
     requests reaching byte `offset` of `name` hang (the first one only with once=True); offset 0 also hangs HEAD."""
 
     def __init__(self):
@@ -54,7 +55,7 @@ class _Server:
                 a, b = 0, len(data) - 1
                 if rng is not None:
                     spec = rng.split("=", 1)[1]
-                    if "," in spec:  # no multipart: uproot falls back to single ranges
+                    if "," in spec:  # no multipart (akstream.root asks for one range per request)
                         self.send_response(200)
                         self.send_header("Content-Length", "0")
                         self.end_headers()
@@ -101,15 +102,10 @@ def good(tmp_path):
 
 
 def _basket(path, k):
-    return int(uproot.open(path)["Events"]["x"].member("fBasketSeek")[k])
-
-
-# uproot's own HTTP source (fsspec's needs aiohttp): the timeout applies to each of its requests
-HTTP = {"handler": uproot.source.http.HTTPSource}
+    return int(aks.root.open(path)["Events"].branch_info("x")["basket_seek"][k])
 
 
 def _hist(files, **kw):
-    kw.setdefault("uproot_options", HTTP)
     return aks.read_root(files, step=1000, **kw).hist("x", (20, 0, 10)).value.values()
 
 
@@ -157,62 +153,39 @@ def test_stalled_open_skipped(server, good, tmp_path):
     np.testing.assert_array_equal(h, _full([(good, 0, 5000)]))
 
 
-def test_timeout_and_uproot_options(good):
-    ds = aks.read_root(good, timeout=None, uproot_options={"num_workers": 2})._dataset
-    assert ds._open_kwargs() == {"num_workers": 2}  # None: nothing given, uproot's default
-    for given, sent in ((None, 30), (30, 30), (30.0, 30), (2.5, 3), (0.2, 1)):  # whole seconds, as XRootD takes them
-        kw = (aks.read_root(good) if given is None else aks.read_root(good, timeout=given))._dataset._open_kwargs()
-        assert kw == {"timeout": sent} and type(kw["timeout"]) is int
-    with pytest.raises(ValueError, match="timeout once"):
-        aks.read_root(good, uproot_options={"timeout": 5})
-    with pytest.raises(ValueError, match="timeout once"):
-        aks.read_samples({"A": {"files": [good]}}, uproot_options={"timeout": 5})
+def test_timeout_option(good):
+    assert aks.read_root(good)._dataset.timeout == 30.0
+    assert aks.read_root(good, timeout=2.5)._dataset.timeout == 2.5
+    assert aks.read_root(good, timeout=None)._dataset.timeout is None
+    for bad in (0, -1):
+        with pytest.raises(ValueError, match="seconds per request"):
+            aks.read_root(good, timeout=bad)
+    with pytest.raises(TypeError):  # uproot is gone, and so are its options
+        aks.read_root(good, uproot_options={"num_workers": 2})
 
 
-class IntTimeoutSource(uproot.source.file.MemmapSource):
-    """a local-file source that refuses a timeout that is not an int, as the XRootD client (File.open, vector_read)."""
-
-    def __init__(self, file_path, **options):
-        if type(options.get("timeout")) is not int:
-            raise TypeError(f"integer argument expected for timeout, got {options.get('timeout')!r}")
-        super().__init__(file_path, **options)
-
-
-def test_timeout_reaches_uproot_as_an_int(good, tmp_path):
-    other = _write(tmp_path / "other.root", seed=5)
-    for timeout in (30, 30.0, 0.5):
-        df = aks.read_root([[good, other], other], step=1000, timeout=timeout,
-                           uproot_options={"handler": IntTimeoutSource})
-        assert df.count().value == 10000  # schema, entry counts and reads: every open got an int
-
-
-class MarkingSource(uproot.source.file.MemmapSource):
-    """a local-file source that leaves a mark of the process opening it (in $AKS_TEST_MARKS)."""
-
-    def __init__(self, file_path, **options):
-        with open(os.path.join(os.environ["AKS_TEST_MARKS"], str(os.getpid())), "a") as f:
-            f.write(file_path + "\n")
-        super().__init__(file_path, **options)
-
-
-def test_uproot_options_reach_the_workers(good, tmp_path, monkeypatch):
-    marks = tmp_path / "marks"
-    marks.mkdir()
-    monkeypatch.setenv("AKS_TEST_MARKS", str(marks))
-    other = _write(tmp_path / "other.root", seed=5)
-    df = aks.read_root([good, other], step=1000, uproot_options={"handler": MarkingSource})
+def test_timeout_reaches_the_workers(server, good, tmp_path):
+    url, other = server.serve(good), server.serve(_write(tmp_path / "other.root", seed=5))
+    server.stall(url, _basket(good, 2))
+    df = aks.read_root([url, other], step=1000, timeout=1, remote_strategy="skip")
     h = df.hist("x", (20, 0, 10))
-    aks.compute(h, workers=2)
-    np.testing.assert_array_equal(h.value.values(), _full([(good, 0, 5000), (other, 0, 5000)]))
-    assert set(os.listdir(marks)) - {str(os.getpid())}  # opened through the handler in the worker processes
+    t0 = time.time()
+    with pytest.warns(RuntimeWarning, match="last_failed"):
+        aks.compute(h, workers=2)
+    assert time.time() - t0 < 30
+    failed = list(aks.last_failed)  # the stall holds every request reaching basket 2 or beyond
+    assert {r["file"] for r in failed} == {url} and 2000 in {r["start"] for r in failed}
+    assert all(r["start"] >= 2000 and "timeout=1 s per request" in r["error"] for r in failed)
+    gone = {r["start"] for r in failed}
+    np.testing.assert_array_equal(h.value.values(), _full([(good, s, s + 1000) for s in range(0, 5000, 1000)
+                                                           if s not in gone] + [(str(tmp_path / "other.root"), 0, 5000)]))
 
 
 def test_replicas_failover_at_open(server, good, tmp_path):
     dead = server.serve(_write(tmp_path / "dead.root", seed=1))
     server.stall(dead, 0)
     t0 = time.time()
-    df = aks.read_root([[dead, server.serve(good)]], step=1000, timeout=1, remote_strategy="retry", retry_delay=100,
-                       uproot_options=HTTP)
+    df = aks.read_root([[dead, server.serve(good)]], step=1000, timeout=1, remote_strategy="retry", retry_delay=100)
     h = df.hist("x", (20, 0, 10)).value.values()
     assert time.time() - t0 < 30  # no retry_delay between replicas
     np.testing.assert_array_equal(h, _full([(good, 0, 5000)]))
@@ -222,7 +195,7 @@ def test_replicas_failover_at_open(server, good, tmp_path):
 def test_replicas_failover_at_read(server, good):
     url = server.serve(good)
     server.stall(url, _basket(good, 2))  # opens, then hangs on one chunk: that chunk and the next ones on the copy
-    df = aks.read_root([[url, server.serve(good, "copy.root")]], step=1000, timeout=1, uproot_options=HTTP)
+    df = aks.read_root([[url, server.serve(good, "copy.root")]], step=1000, timeout=1)
     out = df.collect(["event"]).value
     np.testing.assert_array_equal(np.asarray(out["event"]), np.arange(5000))  # in order: no retry at the end
     assert aks.last_failed == [] and df._dataset.replica_index[url] == 1
@@ -241,12 +214,12 @@ def test_replicas_all_fail_records(tmp_path):
     _corrupt_basket(a, "x", 2)
     _corrupt_basket(b, "x", 2)
     with pytest.warns(RuntimeWarning, match="skipped"):
-        _hist([[a, b]], remote_strategy="skip", uproot_options={})
+        _hist([[a, b]], remote_strategy="skip")
     failed = list(aks.last_failed)
     rec = [r for r in failed if r["start"] == 2000][0]
     assert rec["file"] == a and rec["replicas"] == [a, b]
     _write(b, seed=1)  # one replica readable again: the records read from it
-    later = _hist(failed, uproot_options={})
+    later = _hist(failed)
     np.testing.assert_array_equal(later, _full([(b, r["start"], r["stop"]) for r in failed]))
 
 
@@ -255,8 +228,7 @@ def test_replicas_in_samples_and_friends(server, good, tmp_path):
     server.stall(dead, 0)
     other = _write(tmp_path / "other.root", seed=3)
     df = aks.read_samples({"A": {"files": [[dead, server.serve(good)]]}, "B": {"files": [server.serve(other)]}},
-                          step=1000, timeout=1,
-                          uproot_options=HTTP)
+                          step=1000, timeout=1)
     got = df.hist("x", (20, 0, 10)).value
     np.testing.assert_array_equal(got["A"].values(), _full([(good, 0, 5000)]))
     np.testing.assert_array_equal(got["B"].values(), _full([(other, 0, 5000)]))
@@ -266,6 +238,6 @@ def test_replicas_in_samples_and_friends(server, good, tmp_path):
         f["F"].extend({"y": np.ones(5000)})
     deadf = server.serve(friend)
     server.stall(deadf, 0)
-    df = aks.read_root(server.serve(good), step=1000, timeout=1, friends={"F": [[deadf, server.serve(friend, "f2.root")]]},
-                       uproot_options=HTTP)
+    df = aks.read_root(server.serve(good), step=1000, timeout=1,
+                       friends={"F": [[deadf, server.serve(friend, "f2.root")]]})
     assert df.sum("y").value == 5000.0

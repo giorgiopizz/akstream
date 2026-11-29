@@ -67,7 +67,7 @@ def _scalars(obj, space):
     return obj
 
 
-def call(fn, *args, _name=None, _expensive=False, _cutoff=False, **kwargs):
+def call(fn, *args, _name=None, _expensive=False, **kwargs):
     """the lazy fn(*args, **kwargs): an Expr in the (single) space of its column arguments. Hash-consed."""
     args, kwargs = _unwrap(args), _unwrap(kwargs)
     space = _space_of(args, kwargs)
@@ -77,7 +77,7 @@ def call(fn, *args, _name=None, _expensive=False, _cutoff=False, **kwargs):
     node = cache.get(k)
     if node is None:
         node = Call(space, fn, args, kwargs, _name)
-        node.expensive, node.cutoff = _expensive, _cutoff
+        node.expensive = _expensive
         node.unaligned = _unaligned(node)
         cache[k] = node
         space.dataset.keep.append(fn)  # id(fn) stays unique while the dataset lives
@@ -252,7 +252,7 @@ class Expr:
     def __getitem__(self, item):
         if _row_mask(item, self.space):  # one boolean per row: a selection of rows, as in awkward
             return take(self, implicit_space(item))
-        return call(operator.getitem, self, item, _name="getitem", _cutoff=_is_selection(item))
+        return call(operator.getitem, self, item, _name="getitem")
 
     def __getattr__(self, name):
         if name.startswith("_"):
@@ -313,11 +313,6 @@ def _astype(x, dtype):
     if isinstance(x, np.ndarray):
         return x.astype(dtype)
     return ak.values_astype(x, np.dtype(dtype))
-
-
-def _is_selection(item):
-    """a jagged mask / index applied to a jagged column: worth comparing with nominal after a variation."""
-    return isinstance(item, (Expr, Collection))
 
 
 # ---------------------------------------------------------------- collections
@@ -390,10 +385,9 @@ class Collection:
             child = implicit_space(item)
             return self.take_into(child, lambda e: take(e, child))
         parent = self
-        key_node = item.node if isinstance(item, Expr) else None
 
         def field_fn(name):
-            return call(operator.getitem, parent.field(name), item, _name="getitem", _cutoff=key_node is not None)
+            return call(operator.getitem, parent.field(name), item, _name="getitem")
 
         def counts_fn():
             if isinstance(item, Expr):

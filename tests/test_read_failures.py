@@ -43,8 +43,10 @@ def _hist(paths, **kw):
 
 
 def _full(paths):
-    return sum(np.histogram(uproot.open(p)["Events"].arrays(["x"], library="np", entry_start=s, entry_stop=e)["x"],
-                            20, (0, 10))[0] for p, s, e in paths)
+    """the reference histogram of the given entry ranges (read with akstream.root: uproot also decompresses the basket
+    after a range that ends on its first entry, so it fails on the chunk before a corrupted basket)."""
+    return sum(np.histogram(aks.root.open(p)["Events"].array("x", entry_start=s, entry_stop=e), 20, (0, 10))[0]
+               for p, s, e in paths)
 
 
 def _ranges(records):
@@ -58,9 +60,9 @@ def _all_but(good, bad, failed):
 
 
 def _check_failed(failed, bad):
-    """the corrupted basket (entries 2000-2999) is reported; uproot may also touch it for the chunk before."""
+    """the corrupted basket (entries 2000-2999) is reported (and only its chunk: the one before does not read it)."""
     got = _ranges(failed)
-    assert (bad, 2000, 3000) in got and set(got) <= {(bad, 1000, 2000), (bad, 2000, 3000)}
+    assert set(got) == {(bad, 2000, 3000)}
 
 
 def test_strategy_raise(files):

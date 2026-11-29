@@ -10,7 +10,7 @@
 The same code is lazy on frame columns: aks.p4(df.mu1_pt, ...) is a column whose value is a P4, so (mu1 + mu2).mass is
 a column too, and df.Muon.p4 gives the 4-vectors of a collection.
 
-The loops are C++ (akstream._hep) and follow the plain numpy formulas operation by operation (no fused multiply-add),
+The loops are C++ (akstream._core.hep) and follow the plain numpy formulas operation by operation (no fused multiply-add),
 with the C math library's cos / sin / sinh / asinh / atan2 / hypot, as ROOT: bit-identical to the numpy version where
 numpy uses that library too (any CPU without AVX-512), elsewhere within a few ulp of it. A P4 is a dict of its
 components (px, py, pz, e; pt, eta, phi, mass when built from them), so selections and variations handle it like any
@@ -22,9 +22,9 @@ import numpy as np
 from . import jagged
 
 try:
-    from . import _hep
+    from ._core import hep as _hep
 except ImportError as err:  # pragma: no cover
-    raise ImportError("akstream.vector needs the compiled extension akstream._hep: install the package with "
+    raise ImportError("akstream.vector needs the compiled extension akstream._core.hep: install the package with "
                       "`pip install -e .`") from err
 
 CARTESIAN = ("px", "py", "pz", "e")

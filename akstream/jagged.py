@@ -15,18 +15,17 @@ so the results are always those of awkward (values, dtypes, and the "var * T" ty
     concat(pieces)             -> rows of every piece one after the other, or None
     repeat(values, counts)     -> np.repeat(values, counts)
 
-The gathers run in akstream._hep (one pass, elements copied by size: the same bits as the numpy gathers below, which
-remain for an element size it does not handle).
+The gathers run in akstream._core.hep (one pass, elements copied by size: the same bits as the numpy gathers below, which
+remain for what it does not handle: element sizes other than 1 / 2 / 4 / 8 bytes, object arrays).
 """
 import operator
+import weakref
 
 import awkward as ak
 import numpy as np
 
-try:
-    from . import _hep
-except ImportError:  # the pure-numpy paths below
-    _hep = None
+from ._core import hep as _hep
+from . import layouts as L
 
 _SIZES = (1, 2, 4, 8)
 
@@ -35,40 +34,29 @@ def simple(x):
     if not isinstance(x, ak.Array):
         return None
     layout = x.layout
+    parts = L.list_parts(layout)
+    data = None if parts is None else L.numbers(parts[2])
+    if data is None:
+        return None
     if isinstance(layout, ak.contents.ListOffsetArray):
-        content = layout.content
-        if not _plain(content):
-            return None
         offsets = np.asarray(layout.offsets, dtype=np.int64)
-        data = np.asarray(content.data)
         if offsets[0] != 0 or offsets[-1] != len(data):
             data = data[offsets[0]:offsets[-1]]
             offsets = offsets - offsets[0]
         return offsets, data
-    if isinstance(layout, ak.contents.ListArray):
-        content = layout.content
-        if not _plain(content):
-            return None
-        starts, stops = np.asarray(layout.starts, dtype=np.int64), np.asarray(layout.stops, dtype=np.int64)
-        counts = stops - starts
-        offsets = np.zeros(len(counts) + 1, np.int64)
-        np.cumsum(counts, out=offsets[1:])
-        data = np.asarray(content.data)
-        if len(starts) and np.array_equal(starts[1:], stops[:-1]):  # contiguous view
-            return offsets, data[starts[0]:stops[-1]] if len(starts) else data[:0]
-        if _native(data):
-            return _hep.gather_rows(data, starts, counts)
-        return offsets, data[_gather_index(starts, counts, offsets)]
-    return None
-
-
-def _plain(content):
-    return (isinstance(content, ak.contents.NumpyArray) and content.data.ndim == 1
-            and content.parameter("__array__") is None)
+    starts, stops = parts[0], parts[1]
+    counts = stops - starts
+    offsets = np.zeros(len(counts) + 1, np.int64)
+    np.cumsum(counts, out=offsets[1:])
+    if len(starts) and np.array_equal(starts[1:], stops[:-1]):  # contiguous view
+        return offsets, data[starts[0]:stops[-1]]
+    if _native(data):
+        return _hep.gather_rows(data, starts, counts)
+    return offsets, data[_gather_index(starts, counts, offsets)]
 
 
 def _native(*arrays):
-    return _hep is not None and all(a.ndim == 1 and a.dtype.itemsize in _SIZES and not a.dtype.hasobject
+    return all(a.ndim == 1 and a.dtype.itemsize in _SIZES and not a.dtype.hasobject
                                     for a in arrays)
 
 
@@ -147,6 +135,29 @@ def mask(x, m):
     return wrap(kept[ox], dx[dm])
 
 
+# an index applied to several fields (jets[ak.argsort(jets.pt)]: pt, eta, phi, mass, ...): the per-row walk once, then
+# plain gathers. Keyed by the index's contents array (held weakly: an entry goes with it), valid for fields with the
+# same offsets. The first use runs index_rows as before; the second computes the flat positions, kept for the next ones.
+_FLAT = {}
+
+
+def _shared_flat(ox, oi, pos, key):
+    k = id(key)
+    e = _FLAT.get(k)
+    if e is None or e[0]() is not key:
+        try:
+            ref = weakref.ref(key, lambda _, k=k: _FLAT.pop(k, None))
+        except TypeError:
+            return None
+        _FLAT[k] = [ref, oi, ox, None]
+        return None
+    if (e[1] is not oi and not np.array_equal(e[1], oi)) or (e[2] is not ox and not np.array_equal(e[2], ox)):
+        return None
+    if e[3] is None:
+        e[3] = _hep.index_flat(ox, oi, pos)
+    return e[3]
+
+
 def index(x, i):
     """x[i] for a jagged integer index i (positions inside each row, negative from the end; any number per row), as a
     contiguous array, or None. IndexError where a position is out of its row, as awkward."""
@@ -157,7 +168,11 @@ def index(x, i):
     if len(ox) != len(oi):
         return None
     if _native(dx):
-        return wrap(oi, _hep.index_rows(ox, dx, oi, di.astype(np.int64, copy=False)))
+        pos = di.astype(np.int64, copy=False)
+        flat = _shared_flat(ox, oi, pos, di)
+        if flat is not None:  # the same index on another field of the collection: a plain gather
+            return wrap(oi, dx[flat])
+        return wrap(oi, _hep.index_rows(ox, dx, oi, pos))
     ci = np.diff(oi)
     n = np.repeat(np.diff(ox), ci)
     pos = di.astype(np.int64)
@@ -165,6 +180,269 @@ def index(x, i):
     if len(pos) and (pos.min() < 0 or np.any(pos >= n)):
         raise IndexError("jagged index out of range of its row")
     return wrap(oi, dx[pos + np.repeat(ox[:-1], ci)])
+
+
+def pick(x, i):
+    """x[i] for i = ak.argmax(y, axis=1, keepdims=True) (one optional position per row): one object per row, None
+    for an empty row, as awkward's layout (lists of an IndexedOptionArray); or None."""
+    sx = simple(x)
+    if sx is None or not isinstance(i, ak.Array):
+        return None
+    li = i.layout
+    if not (isinstance(li, ak.contents.RegularArray) and li.size == 1
+            and isinstance(li.content, ak.contents.ByteMaskedArray) and L.plain(li.content.content)
+            and li.content.content.data.dtype.kind in "iu" and li.content.parameters == {} and li.parameters == {}):
+        return None
+    ox, dx = sx
+    rows = len(ox) - 1
+    if len(li) != rows:
+        return None
+    opt = li.content
+    valid = (np.asarray(opt.mask)[:rows] != 0) == opt.valid_when
+    pos = np.asarray(opt.content.data[:rows], dtype=np.int64)
+    counts = np.diff(ox)
+    pos = np.where(pos < 0, pos + counts, pos)
+    if np.any(valid & ((pos < 0) | (pos >= counts))):
+        return None  # awkward raises its IndexError
+    index = np.where(valid, ox[:-1] + pos, -1)
+    return ak.Array(ak.contents.ListOffsetArray(ak.index.Index64(np.arange(rows + 1, dtype=np.int64)),
+                                                ak.contents.IndexedOptionArray(ak.index.Index64(index),
+                                                                               ak.contents.NumpyArray(dx))))
+
+
+# ---------------------------------------------------------------- awkward functions
+# ak.<function>(...) on one level of lists of numbers, as awkward computes it: the same values in the same layout
+# (tests/test_jagged_functions.py compares forms and values with awkward's). Each returns None for any other layout or
+# argument, and awkward runs.
+def _list_axis(axis):
+    return isinstance(axis, int) and not isinstance(axis, bool) and axis in (1, -1)
+
+
+def _option_numbers(layout):
+    """the option layouts of one level of numbers that fill_none handles."""
+    if isinstance(layout, (ak.contents.IndexedOptionArray, ak.contents.ByteMaskedArray, ak.contents.UnmaskedArray)):
+        return L.plain(layout.content) and layout.parameters == {}
+    return False
+
+
+def flatten(array, axis=1, **kwargs):
+    s = simple(array)
+    if kwargs or s is None or axis != 1:
+        return None
+    return ak.Array(ak.contents.NumpyArray(s[1]))
+
+
+def local_index(array, axis=-1, **kwargs):
+    s = simple(array)
+    if kwargs or s is None or not _list_axis(axis):
+        return None
+    return wrap(s[0], _hep.local_index(s[0]))
+
+
+def firsts(array, axis=1, **kwargs):
+    if kwargs or not _list_axis(axis) or not isinstance(array, ak.Array):
+        return None
+    s = simple(array)
+    if s is not None:
+        return ak.Array(ak.contents.IndexedOptionArray(ak.index.Index64(_hep.firsts_index(s[0])),
+                                                       ak.contents.NumpyArray(s[1])))
+    layout = array.layout  # lists of options: x[ak.argmax(y, axis=1, keepdims=True)]
+    if (isinstance(layout, ak.contents.ListOffsetArray) and isinstance(layout.content, ak.contents.IndexedOptionArray)
+            and L.plain(layout.content.content) and layout.content.parameters == {}):
+        first = _hep.firsts_index(np.asarray(layout.offsets, dtype=np.int64))
+        inner = np.asarray(layout.content.index, dtype=np.int64)
+        index = np.where(first >= 0, inner[np.maximum(first, 0)] if len(inner) else -1, -1)
+        return ak.Array(ak.contents.IndexedOptionArray(ak.index.Index64(index), layout.content.content))
+    return None
+
+
+_ARG_DTYPES = {np.dtype(t) for t in ("f4", "f8", "i1", "u1", "i2", "u2", "i4", "u4", "i8", "u8")}
+
+
+def _arg_extreme(kernel, array, axis, keepdims, mask_identity, kwargs):
+    s = simple(array)
+    if kwargs or s is None or not _list_axis(axis) or mask_identity is not True or keepdims not in (True, False) \
+            or s[1].dtype not in _ARG_DTYPES:
+        return None
+    offsets, data = s
+    pos = kernel(offsets, data)
+    out = ak.contents.ByteMaskedArray(ak.index.Index8((pos < 0).view(np.int8)), ak.contents.NumpyArray(pos),
+                                      valid_when=False)
+    if keepdims:
+        out = ak.contents.RegularArray(out, 1, zeros_length=len(pos))
+    return ak.Array(out)
+
+
+def argmax(array, axis=None, keepdims=False, mask_identity=True, **kwargs):
+    return _arg_extreme(_hep.argmax_rows, array, axis, keepdims, mask_identity, kwargs)
+
+
+def argmin(array, axis=None, keepdims=False, mask_identity=True, **kwargs):
+    return _arg_extreme(_hep.argmin_rows, array, axis, keepdims, mask_identity, kwargs)
+
+
+def argcombinations(array, n, replacement=False, axis=1, fields=None, parameters=None, with_name=None, **kwargs):
+    s = simple(array)
+    if kwargs or s is None or n != 2 or replacement is not False or axis != 1 or fields is not None \
+            or parameters is not None or with_name is not None:
+        return None
+    offsets, first, second = _hep.combinations2(s[0])
+    pairs = ak.contents.RecordArray([ak.contents.NumpyArray(first), ak.contents.NumpyArray(second)], None,
+                                    length=len(first))
+    return ak.Array(ak.contents.ListOffsetArray(ak.index.Index64(offsets), pairs))
+
+
+def unflatten(array, counts, axis=0, **kwargs):
+    """values (one number per object) back into rows of `counts` objects."""
+    if kwargs or axis != 0:
+        return None
+    values = _numbers(array)
+    counts = _numbers(counts)
+    if values is None or counts is None or counts.dtype.kind not in "iu":
+        return None
+    offsets = np.zeros(len(counts) + 1, np.int64)
+    np.cumsum(counts, out=offsets[1:])
+    if len(counts) and (counts.min() < 0 or offsets[-1] != len(values)):
+        return None  # awkward raises
+    return wrap(offsets, values)
+
+
+def _numbers(x):
+    """a 1-d numpy array of numbers (numpy, or a flat awkward array of numbers), else None."""
+    if isinstance(x, ak.Array):
+        x = x.layout
+        if not (L.plain(x) and x.parameters == {}):
+            return None
+        x = np.asarray(x.data)
+    if isinstance(x, np.ndarray) and x.ndim == 1 and x.dtype.kind in "biuf":
+        return x
+    return None
+
+
+_FILL_DTYPES = {}
+
+
+def fill_none(array, value, axis=-1, **kwargs):
+    """ak.fill_none(x, scalar) for one level of optional numbers (ak.firsts, ak.argmax without keepdims): numbers of
+    the dtype awkward gives (it promotes like numpy with the value as a 0-d array: ?float32 and 0.0 -> float64)."""
+    if kwargs or axis != -1 or not isinstance(array, ak.Array) or not _option_numbers(array.layout):
+        return None
+    if not (isinstance(value, (bool, int, float)) or (isinstance(value, np.generic) and value.dtype.kind in "biuf")):
+        return None
+    layout = array.layout
+    data = np.asarray(layout.content.data)
+    key = (type(layout), data.dtype, type(value), np.asarray(value).dtype)
+    dtype = _FILL_DTYPES.get(key)
+    if dtype is None:
+        dtype = _FILL_DTYPES[key] = _fill_dtype(type(layout), data.dtype, value)
+    if dtype is False:
+        return None
+    n = len(layout)
+    fill = np.asarray(value).astype(dtype)
+    if isinstance(layout, ak.contents.IndexedOptionArray):
+        index = np.asarray(layout.index, dtype=np.int64)
+        kernel = getattr(_hep, f"fill_index_{_code(data.dtype)}_{_code(dtype)}", None)
+        if kernel is not None:  # one pass, the same C conversion as astype
+            return ak.Array(ak.contents.NumpyArray(kernel(index, data, fill.item())))
+        missing = index < 0
+        out = data.take(np.where(missing, 0, index)) if len(data) else np.zeros(n, data.dtype)
+    elif isinstance(layout, ak.contents.ByteMaskedArray):
+        missing = (np.asarray(layout.mask)[:n] != 0) != layout.valid_when
+        out = data[:n]
+    else:  # UnmaskedArray
+        missing, out = None, data[:n]
+    out = out.astype(dtype)  # a copy, in awkward's (numpy's) conversion
+    if missing is not None:
+        out[missing] = fill
+    return ak.Array(ak.contents.NumpyArray(out))
+
+
+def _code(dtype):
+    return f"{dtype.kind}{dtype.itemsize}" if dtype.byteorder in "=|" else None
+
+
+def _fill_dtype(layout_type, dtype, value):
+    """the dtype of ak.fill_none on a probe of this layout type and content dtype, False when not plain numbers."""
+    content = ak.contents.NumpyArray(np.zeros(1, dtype))
+    if layout_type is ak.contents.IndexedOptionArray:
+        probe = ak.contents.IndexedOptionArray(ak.index.Index64(np.array([0, -1], np.int64)), content)
+    elif layout_type is ak.contents.ByteMaskedArray:
+        probe = ak.contents.ByteMaskedArray(ak.index.Index8(np.array([1], np.int8)), content, valid_when=True)
+    else:
+        probe = ak.contents.UnmaskedArray(content)
+    out = ak.fill_none(ak.Array(probe), value).layout
+    return out.data.dtype if L.plain(out) and out.parameters == {} else False
+
+
+# awkward function -> its fast path here (execute._apply)
+def argsort(array, axis=-1, ascending=True, stable=True, **kwargs):
+    """ak.argsort per row (stable: ties in their order, NaN first in both directions, as awkward 2.9)."""
+    s = simple(array)
+    if kwargs or s is None or not _list_axis(axis) or stable is not True or ascending not in (True, False) \
+            or s[1].dtype not in _ARG_DTYPES:
+        return None
+    offsets, data = s
+    kernel = getattr(_hep, f"argsort_rows_{data.dtype.kind}{data.dtype.itemsize}")
+    return wrap(offsets, kernel(offsets, data, not ascending))
+
+
+_SUM_AS = {"b": np.int64, "i": np.int64, "u": np.uint64}
+
+
+def sum_(array, axis=None, keepdims=False, mask_identity=False, **kwargs):
+    """ak.sum(x, axis=1) of lists of numbers: per row, accumulated in order in the result type (float32 sums in
+    float32, integers and booleans in int64 / uint64), as awkward's reducer."""
+    s = simple(array)
+    if kwargs or s is None or not _list_axis(axis) or keepdims is not False or mask_identity is not False:
+        return None
+    offsets, data = s
+    kind = data.dtype.kind
+    if kind == "f" and data.dtype.itemsize in (4, 8):
+        return ak.Array(ak.contents.NumpyArray(_hep.segment_sum(offsets, data)))
+    if kind in _SUM_AS:  # two's complement: the int64 sum of the uint64 values is their uint64 sum, bit for bit
+        out = _hep.segment_sum(offsets, data.astype(_SUM_AS[kind]).view(np.int64))
+        return ak.Array(ak.contents.NumpyArray(out.view(_SUM_AS[kind])))
+    return None
+
+
+def _flags(data):
+    if data.dtype == np.bool_:
+        return data
+    if data.dtype.kind in "iuf":
+        return data != 0  # NaN is true, as awkward's any / all
+    return None
+
+
+def any_(array, axis=None, keepdims=False, mask_identity=False, **kwargs):
+    s = simple(array)
+    if kwargs or s is None or not _list_axis(axis) or keepdims is not False or mask_identity is not False:
+        return None
+    flags = _flags(s[1])
+    if flags is None:
+        return None
+    return ak.Array(ak.contents.NumpyArray(_hep.segment_any(flags, np.diff(s[0]))))
+
+
+def all_(array, axis=None, keepdims=False, mask_identity=False, **kwargs):
+    s = simple(array)
+    if kwargs or s is None or not _list_axis(axis) or keepdims is not False or mask_identity is not False:
+        return None
+    flags = _flags(s[1])
+    if flags is None:
+        return None
+    return ak.Array(ak.contents.NumpyArray(~_hep.segment_any(~flags, np.diff(s[0]))))
+
+
+def num(array, axis=1, **kwargs):
+    s = simple(array)
+    if kwargs or s is None or not _list_axis(axis):
+        return None
+    return ak.Array(ak.contents.NumpyArray(np.diff(s[0])))
+
+
+FUNCTIONS = {ak.flatten: flatten, ak.local_index: local_index, ak.firsts: firsts, ak.argmax: argmax,
+             ak.argmin: argmin, ak.argcombinations: argcombinations, ak.unflatten: unflatten,
+             ak.fill_none: fill_none, ak.argsort: argsort, ak.sum: sum_, ak.any: any_, ak.all: all_, ak.num: num}
 
 
 # ---------------------------------------------------------------- rows

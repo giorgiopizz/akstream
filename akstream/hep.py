@@ -2,7 +2,7 @@
 
 awkward expresses these with intermediate jagged arrays (combinations, padding, masks) and pays a fixed cost per
 operation; here each one is a single pass over the flat contents and offsets (numpy where a gather is enough, the C++
-extension akstream._hep where an event loop is needed). All are row-local, so they work inside aks.apply and under
+extension akstream._core.hep where an event loop is needed). All are row-local, so they work inside aks.apply and under
 variations.
 
 Every function also takes lazy frame columns (and max_mass_pair a collection): the result is then lazy too (a tuple of
@@ -36,9 +36,9 @@ import awkward as ak
 import numpy as np
 
 try:
-    from . import _hep
+    from ._core import hep as _hep
 except ImportError as err:  # pragma: no cover
-    raise ImportError("akstream.hep needs the compiled extension akstream._hep: install the package with "
+    raise ImportError("akstream.hep needs the compiled extension akstream._core.hep: install the package with "
                       "`pip install -e .` (or `python setup.py build_ext --inplace`)") from err
 
 from . import jagged as _jagged

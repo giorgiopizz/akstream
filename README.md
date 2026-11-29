@@ -1,9 +1,9 @@
 # akstream
 
-Streaming, pandas-like analysis of ROOT trees with awkward arrays. uproot is the only I/O backend (reading and
-writing). Columns are lazy; one pass over the files fills every booked result; only the branches that the results
-need are read; systematic variations (RDataFrame `Vary`) are evaluated as **deltas**: under a variation only the rows
-whose inputs actually change are recomputed.
+Streaming, pandas-like analysis of ROOT trees with awkward arrays. ROOT files are read and written by akstream's own
+C++ (`akstream.root`: local files, `http://` and `root://`, no ROOT and no uproot). Columns are lazy; one pass over the files fills every booked result; only the branches that the results
+need are read; systematic variations (RDataFrame `Vary`) are evaluated on the rows that change: under a variation
+only the rows whose inputs actually change are recomputed, and histograms are corrected there.
 
 Documentation: [docs/api.md](docs/api.md) (the interface, with examples) and [docs/internals.md](docs/internals.md)
 (where the code is, how a run goes, the C++ extension).
@@ -59,7 +59,7 @@ df.hist("mjj", (40, 0, 4000))
 |---|---|
 | `aks.read_root(files, tree, step, entry_start, entry_stop, threads, friends, rdf_compatible)` | a `Frame` (files: path, glob, list or `file.root:tree`); `friends={tree: files}` = TTree friends (same entries, one file per main file), `aks.Friend(files, match={"gj_event": "event"})` also checks the alignment chunk by chunk; `rdf_compatible=True`: evaluate as C++ / RDataFrame does (double literals in expression strings, ROOT GenVector 4-vectors), to reproduce RDF code bit for bit |
 | `read_root(..., remote_strategy=0 / 1 / 2, retries, retry_delay)`, `aks.last_failed` | unreadable chunks: raise / skip / retry at the end; the skipped ones as records, `read_root(aks.last_failed)` processes them later |
-| `read_root(..., timeout=30, uproot_options={...})`, `files=[[url1, url2], ...]` | a server that stops answering raises instead of hanging (seconds per request); replicas of a file: the next one at once on a failure |
+| `read_root(..., timeout=30)`, `files=[[url1, url2], ...]` | a server that stops answering raises instead of hanging (seconds per request); replicas of a file: the next one at once on a failure |
 | `ak.zip({...}, with_name="Momentum4D")`, `vector.zip`, `ak.<function>(column)` | plain awkward / scikit-hep vector code on lazy columns: vector properties and methods (`v.mass`, `v.deltaR(w)`) are lazy |
 | `x[mask]` (one boolean per row), `ak.unflatten(f(ak.flatten(x)), counts)` | awkward-style row selections inside expressions and object-level intermediates, exact under variations |
 | `aks.read_samples({"DY": {"files": [...], "xs": 6077.0}, "data": {"files": [...], "genWeight": 1.0}}, tree, step)` | one `Frame` over several samples (per-sample `files`, `tree`, `step`; every other key a constant column, standing in for a branch the sample lacks); `df.sample == "DY"` in selections; results per sample: `histos["mll"].value["DY"]["jes:up"]` (a plain `hist.Hist`); a variation runs on the samples that have its branches |
@@ -85,7 +85,8 @@ df.hist("mjj", (40, 0, 4000))
 | `aks.apply(fn, *cols, when=)`, `aks.onnx(path, cols)` | row-local user functions of columns / ONNX models (treated as expensive) |
 | `df.hist(x, (n, lo, hi) / edges / axis, weight)`, `df.hist([x, y, ...], axes=[...])`, `df.hists({name: binning}, weight, varied)` | `hist.Hist` (Weight storage), any number of dimensions; axes `aks.Regular`, `aks.Variable`, `aks.IntCategory` (or the hist ones); x a column or expression string; jagged x fills per object |
 | `df.sum(col, weight)`, `df.count()`, `df.groupby(key).sum(col) / .count()` | `df.count()` = the number of rows; a sum of weights is `df.sum("weight")` |
-| `df.collect(cols)`, `df.head(n)`, `df.peek(expr)`, `df.to_root(path, cols)` | awkward arrays / a TTree written with uproot (collections as `nX` + `X_f`) |
+| `df.collect(cols)`, `df.head(n)`, `df.peek(expr)`, `df.to_root(path, cols)` | awkward arrays / a TTree written by `akstream.root` (collections as `nX` + `X_f`) |
+| `aks.root.recreate(path)["dir/h"] = hist` | TH1D / TH2D / TH3D / THnD from hist, boost-histogram or numpy histograms (edges, labels, fSumw2, ROOT's statistics), in directories, with trees (`.mktree`) |
 | `df.to_parquet(path, cols, row_group_entries, compression="auto", counters=True)` | the same rows and columns as `to_root`, as a flat parquet file (collections as `nX` + `X_f` lists; `aks.varied` too) |
 | `aks.varied(df.to_root("out.root", cols))` | one file for every variation (as RDataFrame's Snapshot with `fIncludeVariations`): the rows selected in the nominal or in any variation; `col` = nominal value on every row, `col__jes_up` only where that variation changes `col`, `passed` and `passed__jes_up` (only variations that can move the selection) |
 | `aks.varied(df.to_root("out/{tag}/f.root", cols))` | one file per variation in the same pass (`{variation}`, `{group}`, `{tag}`; nominal = "nominal"): per chunk the nominal rows with the rows a variation changes replaced by their recomputation |
@@ -101,13 +102,13 @@ Expressions must be **row-local** (row *i* of the output depends only on row *i*
 
 * **Graph.** Every column is a node (`Source` branch, `Call`, `Take` = a parent column on a selection's rows, `Zip`
   = a record whose fields load on touch). Identical expressions are one node (hash-consing).
-* **Reading.** `compute` walks the graph from the results: the branches reached are read per chunk in two bulk uproot
-  calls (flat as numpy, jagged as awkward). Fields of a record handed whole to an awkward function are read lazily
+* **Reading.** `compute` walks the graph from the results: the branches reached are read per chunk in one bulk call
+  (`akstream.root`: every basket planned, then decompressed in one pass; flat as numpy, jagged as awkward). Fields of a record handed whole to an awkward function are read lazily
   and, from the next chunk on, in bulk.
 * **Nominal.** Per chunk, each node is evaluated once; a selection stores its row ids. Flat values are numpy (no
   awkward dispatch on per-event columns). Values are freed after their last consumer, except the ones a variation
   pass reads (nodes a variation does not recompute, compared nodes, masks, results).
-* **Variations (default: fused).** Per variation, the affected nodes are split into a cheap prefix (selections, masks)
+* **Variations.** Per variation, the affected nodes are split into a cheap prefix (selections, masks)
   and the part downstream of expensive nodes (`aks.apply`, `aks.onnx`). Phase 1 evaluates the prefix where the varied
   inputs differ and compares it with nominal: the rows R that change (for written results, `to_root`, R also holds
   every row whose varied inputs differ: no column-by-column comparison). Phase 2 evaluates everything downstream once, on
@@ -118,24 +119,19 @@ Expressions must be **row-local** (row *i* of the output depends only on row *i*
   moving, the comparison costs more than it saves.
   `aks.apply(fn, *args, when=[exprs])` lets the rows where `exprs` change decide the recomputation of fn (e.g. the
   selected jets, for a function of all the jets).
-* **Variations (engine="delta", and exact=True).** For each variation, a node downstream of a varied column is a *delta*: the rows whose value differs
-  from nominal and their values. A row-local node is recomputed only on the union of its inputs' changed rows;
-  selections track the rows a variation removes or adds (added rows get every column computed). Before an expensive
-  node (DNN, `aks.apply`) and after collection selections, recomputed values are compared with nominal and unchanged
-  rows are dropped ("early cutoff"): e.g. an event whose only shifted jet fails the jet selection both ways never
-  reaches the DNN. Histograms are corrected on the changed rows only (`-nominal +varied`), so a sparse variation costs
-  O(changed rows), not O(events). Above `dense_fraction` (default 0.25; 0.95 for expensive nodes) of changed rows a node is recomputed on every
-  row instead, with no bookkeeping: variations that move everything (muon scale, weights) cost one plain recompute.
+* **Exact mode.** `compute(exact=True)` runs the same passes but fills each varied histogram with every row of its
+  selection (the nominal values on the rows that do not change, merged in row order with the recomputed ones) instead
+  of nominal + a correction: bit for bit a full recomputation. The default differs only by float summation order
+  (~1e-14 relative).
 * **Checks.** `compute(validate=k)` evaluates every variation by brute force (all affected nodes on all rows) on the
-  first *k* chunks and asserts the delta evaluation fills the same histograms. `exact=True` refills every row of each
-  variation (identical to a full recomputation; the default correction differs only by float summation order, ~1e-14).
+  first *k* chunks and asserts the engine fills the same histograms (exact mode: bit for bit).
 * **Parallel.** `workers=N` spawns processes (the graph travels with cloudpickle) over contiguous chunk ranges;
   results merge (files: one part per task).
 
 ## akstream.hep: fast kernels for jagged collections
 
 Generic operations most analyses need, as single passes over flat contents + offsets (numpy gathers, and a small C++
-extension `akstream._hep` for the event loops). Row-local, so they work inside `aks.apply` and under variations, and
+extension `akstream._core.hep` for the event loops). Row-local, so they work inside `aks.apply` and under variations, and
 bit-identical to the equivalent awkward code (dtype promotion included):
 
 | | replaces |
@@ -168,10 +164,12 @@ ROOT 6.40 on any CPU (the transcendental functions are the C math library's, not
 disappears once the result is stored as float.
 
 **Build.** `pip install akstream` installs a prebuilt wheel where one exists (Linux x86_64 / aarch64, macOS); otherwise
-the extension is compiled at install time (a C++17 compiler; pybind11 >= 2.12 is fetched by pip). For a development
-install: `pip install -e .[test]`, or `python setup.py build_ext --inplace` with pybind11 >= 2.12 available (NumPy 2
-support; e.g. the LCG_110 view ships 2.11: `pip install --target <dir> "pybind11>=2.13"` and put `<dir>` first in
-PYTHONPATH for the build). It is compiled
+the extensions are compiled at install time (a C++17 compiler, nanobind and numpy fetched by pip; the compression
+libraries libdeflate, zstd, liblzma and liblz4, and for root:// the XRootD client, from the system). For a development
+install: `pip install -e .[test]`, `python setup.py build_ext --inplace`, or `./build.sh` (in place, the sources
+compiled in parallel; the LCG_110 view has nanobind). The C++ is one extension, `akstream._core` (submodules `hep`,
+`exec`, `rows`, `io`), plus `akstream._xrootd` where the XRootD client is installed. The kernels
+are compiled
 without fused multiply-add (`-ffp-contract=off`) and without the sin + cos -> sincos fusion (glibc's `sincos` rounds
 differently) so its floating point matches numpy exactly.
 `AKSTREAM_STATIC_LIBSTDCXX=1` links libstdc++ statically (for a build used where the compiler runtime is absent).
@@ -185,5 +183,7 @@ The tests that compare with ROOT itself (GenVector arithmetic) run when PyROOT i
 
 ## License
 
-BSD 3-Clause, see [LICENSE](LICENSE). akstream depends on awkward, uproot, numpy, hist, boost-histogram and
-cloudpickle (all BSD-3-Clause) and is built with pybind11 (BSD-3-Clause).
+BSD 3-Clause, see [LICENSE](LICENSE). akstream depends on awkward, numpy, hist, boost-histogram and
+cloudpickle (all BSD-3-Clause), is built with nanobind (BSD-3-Clause) and links the compression libraries
+libdeflate (MIT), zstd (BSD), liblzma (0BSD) and liblz4 (BSD-2), and for `root://` the XRootD client (LGPL-3) where it is
+installed. `akstream.root` is a C++ port of rootrs.

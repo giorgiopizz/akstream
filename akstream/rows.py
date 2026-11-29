@@ -8,8 +8,22 @@ import awkward as ak
 import numpy as np
 
 from . import jagged
+from . import layouts as L
+
+from ._core import rows as _rows  # the same results as the numpy formulations here, in one linear pass (merges over sorted ids,
+# comparisons in place); the numpy code remains for what it declines (other dtypes, unsorted sparse unions)
 
 EMPTY = np.empty(0, np.int64)
+_FLAT = {np.dtype(t) for t in ("f4", "f8", "i1", "i2", "i4", "i8", "u1", "u2", "u4", "u8", "?")}
+
+
+def _ids(*xs):
+    """the arrays are int64 row-id arrays _rows takes as they are."""
+    return all(isinstance(x, np.ndarray) and x.dtype == np.int64 and x.ndim == 1 for x in xs)
+
+
+def _flat(*xs):
+    return all(x.ndim == 1 and x.dtype in _FLAT and x.dtype.isnative for x in xs)
 
 
 def as_ids(x):
@@ -26,6 +40,10 @@ def union(*sets):
         return EMPTY
     if len(sets) == 1:
         return sets[0]
+    if _ids(*sets):
+        out = _rows.union(sets)
+        if out is not None:
+            return out
     total = sum(len(x) for x in sets)
     hi = max(int(x[-1]) for x in sets) + 1
     if total * 8 > hi:  # dense enough: a boolean scatter beats sorting
@@ -43,12 +61,16 @@ def union(*sets):
 def intersect(a, b):
     if not len(a) or not len(b):
         return EMPTY
+    if _ids(a, b):
+        return _rows.intersect(a, b)
     return a[member(a, b)]
 
 
 def difference(a, b):
     if not len(a) or not len(b):
         return a
+    if _ids(a, b):
+        return _rows.difference(a, b)
     return a[~member(a, b)]
 
 
@@ -56,6 +78,8 @@ def member(a, b):
     """mask over `a`: a[i] is in `b` (both sorted)."""
     if not len(b):
         return np.zeros(len(a), bool)
+    if _ids(a, b):
+        return _rows.member(a, b)
     pos = np.searchsorted(b, a)
     pos[pos == len(b)] = len(b) - 1
     return b[pos] == a
@@ -65,6 +89,8 @@ def positions(ids, universe):
     """index of each of `ids` inside `universe` (ids must be a subset of universe; universe None = identity)."""
     if universe is None:
         return ids
+    if _ids(ids, universe):
+        return _rows.positions(ids, universe)
     return np.searchsorted(universe, ids)
 
 
@@ -171,18 +197,17 @@ class _Unsupported(Exception):
     pass
 
 
-def _list_parts(layout):
-    if isinstance(layout, ak.contents.ListOffsetArray):
-        o = np.asarray(layout.offsets)
-        return o[:-1], o[1:], layout.content
-    if isinstance(layout, ak.contents.ListArray):
-        return np.asarray(layout.starts), np.asarray(layout.stops), layout.content
-    return None
+def _numeric_lists(layout):
+    """(starts, stops, flat numbers) of a list of numbers (wrappers that do not change values stripped), or None."""
+    p = L.list_parts(L.strip(layout))
+    if p is None:
+        return None
+    data = L.numbers(L.strip(p[2]))
+    return None if data is None else (p[0], p[1], data)
 
 
-def _flat_values(starts, stops, content):
+def _flat_values(starts, stops, data):
     """the elements of every list in order, as one numpy array (a slice when the lists are contiguous)."""
-    data = np.asarray(content.data)
     n = len(starts)
     if n == 1 or np.array_equal(starts[1:], stops[:-1]):
         return data[starts[0]:stops[-1]] if n else data[:0]
@@ -202,17 +227,15 @@ def masked_row_differs(xa, xb, ma, mb):
     masks differ, or an element selected by the mask differs. None if the layouts do not allow the flat computation."""
     parts = []
     for v in (xa, xb, ma, mb):
-        if not isinstance(v, ak.Array):
-            return None
-        lay = _strip(v.layout)
-        p = _list_parts(lay)
+        p = _numeric_lists(v.layout) if isinstance(v, ak.Array) else None
         if p is None:
             return None
-        s, e, c = p
-        c = _strip(c)
-        if not isinstance(c, ak.contents.NumpyArray):
-            return None
-        parts.append((s, e, c))
+        parts.append(p)
+    flat = [(as_ids(s), as_ids(e), d) for s, e, d in parts]
+    if _flat(*[f[2] for f in flat]):
+        out = _rows.masked_list_differs(*[x for f in flat for x in f])
+        if out is not None:
+            return out
     counts = parts[0][1] - parts[0][0]
     if any(not np.array_equal(p[1] - p[0], counts) for p in parts[1:]):
         return None
@@ -224,13 +247,12 @@ def masked_row_differs(xa, xb, ma, mb):
 def _flat_list_differs(la, lb):
     """jagged lists of numbers with the same counts per row (a JES-like variation): compare the flat contents and
     reduce per row with a cumulative sum. None if the fast path does not apply."""
-    pa, pb = _list_parts(la), _list_parts(lb)
+    pa, pb = _numeric_lists(la), _numeric_lists(lb)
     if pa is None or pb is None:
         return None
-    (sa, ea, ca), (sb, eb, cb) = pa, pb
-    ca, cb = _strip(ca), _strip(cb)
-    if not (isinstance(ca, ak.contents.NumpyArray) and isinstance(cb, ak.contents.NumpyArray)):
-        return None
+    (sa, ea, xa), (sb, eb, xb) = pa, pb
+    if xa.dtype == xb.dtype and _flat(xa, xb):
+        return _rows.list_differs(as_ids(sa), as_ids(ea), xa, as_ids(sb), as_ids(eb), xb)
     counts, counts_b = ea - sa, eb - sb
     n = len(counts)
     if n == 0:
@@ -239,7 +261,7 @@ def _flat_list_differs(la, lb):
     same = np.flatnonzero(~out)
     if len(same) < n:
         sa, ea, sb, eb, counts = sa[same], ea[same], sb[same], eb[same], counts[same]
-    da, db = _flat_values(sa, ea, ca), _flat_values(sb, eb, cb)
+    da, db = _flat_values(sa, ea, xa), _flat_values(sb, eb, xb)
     if da.dtype != db.dtype and (da.dtype.kind != db.dtype.kind):
         return None
     out[same] = _row_any(_numpy_differs(da, db), counts)
@@ -248,17 +270,14 @@ def _flat_list_differs(la, lb):
 
 def _row_any(flags, counts):
     """per row of counts objects (in order): any of its flags."""
-    if jagged._hep is not None:
-        return jagged._hep.segment_any(np.asarray(flags, bool), counts)
-    c = np.zeros(len(flags) + 1, np.int64)
-    np.cumsum(flags, out=c[1:])
-    bounds = np.concatenate([[0], np.cumsum(counts)])
-    return c[bounds[1:]] > c[bounds[:-1]]
+    return jagged._hep.segment_any(np.asarray(flags, bool), counts)
 
 
 def _numpy_differs(a, b):
     if a.shape != b.shape:
         return np.ones(len(a), bool)
+    if a.dtype == b.dtype and _flat(a, b):
+        return _rows.values_differ(a, b)
     d = a != b
     if a.dtype.kind == "f" or b.dtype.kind == "f":
         d &= ~(np.isnan(a) & np.isnan(b))
@@ -267,14 +286,8 @@ def _numpy_differs(a, b):
     return d
 
 
-def _strip(layout):
-    while isinstance(layout, ak.contents.IndexedArray):
-        layout = layout.project()
-    return layout
-
-
 def _ak_differs(la, lb):
-    la, lb = _strip(la), _strip(lb)
+    la, lb = L.strip(la), L.strip(lb)
     n = la.length
     if isinstance(la, ak.contents.NumpyArray) and isinstance(lb, ak.contents.NumpyArray):
         return _numpy_differs(np.asarray(la.data), np.asarray(lb.data))

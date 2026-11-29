@@ -14,6 +14,7 @@ Every awkward function is available lazily as aks.<name> (aks.sum, aks.num, aks.
 that act on each field (pad_none, fill_none, firsts, ...) also take a collection and return one. akstream.hep kernels
 take lazy columns too (hep.max_mass_pair(df.Jet), hep.pick(df.Jet.pt, idx, 0)).
 """
+import os as _os
 from importlib import metadata as _metadata
 
 import awkward as _ak
@@ -24,6 +25,7 @@ from .expr import Collection, Expr, call, zip_record
 from .frame import Frame
 from .io import ArraysDataset, Dataset, Friend, ParquetDataset, ReplicaMismatch, SamplesDataset
 from .results import IntCategory, Regular, Variable, to_hist
+from . import root
 from . import vector as _vector
 
 try:
@@ -36,14 +38,15 @@ __all__ = ["read_root", "read_samples", "read_parquet", "from_arrays", "to_hist"
 
 
 def read_root(files, tree="Events", step=200_000, entry_start=0, entry_stop=None, threads=0, friends=None,
-              rdf_compatible=False, remote_strategy=0, retries=3, retry_delay=10.0, timeout=30.0, uproot_options=None):
-    """a Frame over the TTree `tree` of `files` (a path, a glob, a list, or 'file.root:tree'). An entry of the list
+              rdf_compatible=False, remote_strategy=0, retries=3, retry_delay=10.0, timeout=30.0):
+    """a Frame over the TTree `tree` of `files` (a path, a glob, a list, or 'file.root:tree'; local paths, http:// and
+    root:// URLs, read by akstream.root). An entry of the list
     that is itself a list holds replicas of one file ([[url1, url2], ...], the first naming it): a failed open or read
     moves on to the next replica at once, and a replica that works stays in use; a chunk fails (remote_strategy) only
     when every replica failed. Replicas must be identical: another number of entries raises ReplicaMismatch.
 
     step     entries per chunk (memory scales with it)
-    threads  uproot decompression threads per process
+    threads  decompression threads per process (0: the calling thread)
     friends  {tree name: files or aks.Friend(files, match={friend branch: main branch})}: friend trees
              (TTree::AddFriend), one file per main file in the same order, with the same entries; their branches are
              columns too; `match` branches are checked to agree entry by entry
@@ -64,16 +67,15 @@ def read_root(files, tree="Events", step=200_000, entry_start=0, entry_stop=None
     timeout  seconds per request to the file server (an open, a stat, one vector read: not per chunk; whole seconds,
              rounded up, as the XRootD client takes them), so that a server that stops answering raises (and
              remote_strategy applies) instead of hanging for XRootD's 30 minutes; raise it for a slow link with large
-             chunks; None: uproot's default (no limit for XRootD)
-    uproot_options  more uproot.open options ({"handler": ..., "num_workers": ...}); the timeout goes as timeout=
+             chunks; None: no limit (XRootD's own default for root://)
     """
     ds = Dataset(files, tree, step, entry_start, entry_stop, threads, friends, rdf_compatible, remote_strategy, retries,
-                 retry_delay, timeout, uproot_options)
+                 retry_delay, timeout)
     return Frame(ds, ds.root)
 
 
 def read_samples(samples, tree="Events", step=200_000, threads=0, rdf_compatible=False, remote_strategy=0, retries=3,
-                 retry_delay=10.0, timeout=30.0, uproot_options=None):
+                 retry_delay=10.0, timeout=30.0):
     """a Frame over several samples: {name: {"files": ..., "tree": ..., "step": ..., constant: value, ...}} (tree and
     step default to the arguments; every other key is a constant column of that sample: xs, is_data, ...).
 
@@ -89,9 +91,8 @@ def read_samples(samples, tree="Events", step=200_000, threads=0, rdf_compatible
                       column) it needs a pass of its own before (with a warning)
     A chunk never mixes samples. A branch missing from a sample's files is an error when that sample's chunks need it
     (a selection does not avoid the read): give it as a constant of that sample.
-    files, remote_strategy, retries, retry_delay, timeout, uproot_options: as read_root (replica lists too)"""
-    ds = SamplesDataset(samples, tree, step, threads, rdf_compatible, remote_strategy, retries, retry_delay, timeout,
-                        uproot_options)
+    files, remote_strategy, retries, retry_delay, timeout: as read_root (replica lists too)"""
+    ds = SamplesDataset(samples, tree, step, threads, rdf_compatible, remote_strategy, retries, retry_delay, timeout)
     return Frame(ds, ds.root)
 
 
@@ -117,14 +118,26 @@ def from_arrays(data, step=200_000, rdf_compatible=False):
     return Frame(ds, ds.root)
 
 
-def apply(fn, *args, name=None, when=None, **kwargs):
+def apply(fn, *args, name=None, when=None, trace=None, **kwargs):
     """a row-local user function of lazy columns: fn(*values, **kwargs) must return one value per input row (an array,
     or a dict of arrays: then e["name"] is one of its columns) and row i must depend only on row i of the inputs. Under
     a variation it is recomputed only on the rows whose inputs really changed (it is treated as expensive).
 
     when: optional list of expressions that decide, row by row, whether the output can change (e.g. the selected jets,
     for a function of all the jets that only uses the selected ones): under a variation fn is recomputed only where one
-    of them changed, and still receives `args`. A promise about fn; compute(validate=...) checks it."""
+    of them changed, and still receives `args`. A promise about fn; compute(validate=...) checks it.
+
+    trace: first call fn on the lazy columns themselves (default: on, unless AKSTREAM_TRACE=0; never with `when`).
+    If everything fn does is something lazy columns support (awkward functions, numpy ufuncs, indexing, arithmetic),
+    the result is that graph of akstream operations: each runs its fast path (akstream.jagged), element-wise steps are
+    fused, and a variation recomputes it node by node. Anything else (a Python branch on values, a numpy function that
+    is not row-local, a result that is not a column) falls back to the opaque call of fn. The columns are the same
+    either way (the same awkward / numpy operations on the same inputs); histograms under a sparse variation can
+    differ in the last bits (another set of rows is corrected; with compute(exact=True) they are identical)."""
+    if (TRACE if trace is None else trace) and when is None:
+        traced = _trace(fn, args, kwargs)
+        if traced is not None:
+            return traced
     out = call(fn, *args, _name=name or getattr(fn, "__name__", "apply"), _expensive=True, **kwargs)
     if when is not None:
         triggers = [w.node for w in when]
@@ -132,6 +145,26 @@ def apply(fn, *args, name=None, when=None, **kwargs):
             raise ValueError("apply(when=...): the trigger columns must be in the same selection as the inputs")
         out.node.set_trigger(triggers)
     return out
+
+
+TRACE = _os.environ.get("AKSTREAM_TRACE", "1") != "0"  # on by default; AKSTREAM_TRACE=0: opaque calls
+
+
+def _trace(fn, args, kwargs):
+    """fn(*args, **kwargs) on the lazy columns: its result when that is a column (or a dict of columns), else None."""
+    try:
+        out = fn(*args, **kwargs)
+    except Exception:  # an operation lazy columns do not support: the opaque call
+        return None
+    if isinstance(out, (Expr, Collection)):
+        return out
+    if isinstance(out, dict) and out and all(isinstance(v, (Expr, Collection)) for v in out.values()):
+        return call(_columns, _name=getattr(fn, "__name__", "apply"), **out)
+    return None
+
+
+def _columns(**columns):
+    return columns
 
 
 def _lazy(*args):
@@ -204,9 +237,9 @@ def checked(value, condition, message):
 
 
 def checkpoint(expr):
-    """mark a column as worth comparing with nominal after a variation (rows whose value did not change are not
-    propagated downstream)."""
-    expr.node.cutoff = True
+    """mark a column as worth comparing with nominal under a variation: what reads it is recomputed only on the rows
+    where its value changed (as before an expensive node)."""
+    expr.node.checkpoint = True
     return expr
 
 
@@ -251,7 +284,7 @@ class OnnxModel:
 def onnx(path, inputs, input_name=None, output=0, threads=1, transform=None):
     """score an ONNX model on the listed input columns (stacked as float32 in order)."""
     model = OnnxModel(path, input_name, output, threads, transform)
-    return apply(model, *inputs, name=f"onnx:{path.rsplit('/', 1)[-1]}")
+    return apply(model, *inputs, name=f"onnx:{path.rsplit('/', 1)[-1]}", trace=False)
 
 
 def zip(fields, counts=None, **kwargs):  # noqa: A001 (mirrors ak.zip)
@@ -303,6 +336,7 @@ class _AxisChecked:
     def __init__(self, name, fn):
         import inspect
         self.name, self.fn = name, fn
+        self.awkward_function = fn  # its fast path in akstream.jagged (execute._apply)
         self.__name__ = name
         self._sig = inspect.signature(fn)
 
