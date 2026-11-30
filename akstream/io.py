@@ -101,6 +101,18 @@ def error_text(err):
     return f"{type(err).__name__}: {err}"[:500] + notes[:500]
 
 
+def add_note(err, note):
+    """err.add_note(note); on Python 3.10 the same __notes__ list, which error_text (the records) reads and the
+    traceback does not show."""
+    if hasattr(err, "add_note"):
+        err.add_note(note)
+        return
+    try:
+        err.__notes__ = [*getattr(err, "__notes__", ()), note]
+    except (AttributeError, TypeError):
+        pass
+
+
 class Friend:
     """a friend tree's files (one per main file, same order and entries) and the branches that must agree entry by entry
     with the main tree's: match={friend branch: main branch}, checked on every chunk that reads the friend."""
@@ -194,11 +206,11 @@ class Dataset:
 
     def note_timeout(self, err):
         """the hint for a timed-out request, once, on the exception (its notes are part of the error records)."""
-        if self.timeout is None or not _timeout_like(err) or not hasattr(err, "add_note"):
+        if self.timeout is None or not _timeout_like(err):
             return
         if any(n.startswith("akstream: timeout=") for n in getattr(err, "__notes__", ())):
             return
-        err.add_note(f"akstream: timeout={self.timeout:g} s per request (an open, a stat, one vector read): raise it "
+        add_note(err, f"akstream: timeout={self.timeout:g} s per request (an open, a stat, one vector read): raise it "
                      f"with read_root(timeout=...) / read_samples(timeout=...) for a slow link, timeout=None for none")
 
     def _open_tree(self, path, tree, entries=None):
@@ -224,9 +236,9 @@ class Dataset:
             self.replica_index[path] = k
             return f, t
         err = errors[-1][1]
-        if len(errors) > 1 and hasattr(err, "add_note"):
-            err.add_note("akstream: every replica failed: " + "; ".join(f"{u}: {error_text(e)[:200]}"
-                                                                      for u, e in errors[:-1]))
+        if len(errors) > 1:
+            add_note(err, "akstream: every replica failed: " + "; ".join(f"{u}: {error_text(e)[:200]}"
+                                                                       for u, e in errors[:-1]))
         raise err
 
     def next_replica(self, path):

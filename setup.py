@@ -42,7 +42,11 @@ def nanobind_extension(name, sources, link=(), include_dirs=(), flags=()):
 
 
 def library(name):
-    """the link argument of the shared library `name` (lz4 -> -l:liblz4.so.1: no development symlink needed)."""
+    """the link argument of the shared library `name` (lz4 -> -l:liblz4.so.1: no development symlink needed); also
+    looked for in LIBRARY_PATH, which the compiler searches (Homebrew's lib on macOS)."""
+    for d in os.environ.get("LIBRARY_PATH", "").split(":"):
+        if d and any(os.path.exists(os.path.join(d, f"lib{name}{ext}")) for ext in (".so", ".dylib")):
+            return f"-l{name}"
     found = ctypes.util.find_library(name)
     if found is None:
         raise SystemExit(f"akstream._core needs lib{name} and its headers (the ROOT compression codecs: libdeflate, "

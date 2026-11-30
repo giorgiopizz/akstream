@@ -165,7 +165,8 @@ pt cosh(eta), sums converted back to (pt, eta, phi, m), negative masses and phi 
 ROOT 6.40 on any CPU (the transcendental functions are the C math library's, not numpy's); ROOT 6.36 evaluates GenVector with fused multiply-adds on CPUs that have them, ~1e-16 relative, which
 disappears once the result is stored as float.
 
-**Build.** `pip install akstream` installs a prebuilt wheel where one exists (Linux x86_64 / aarch64, macOS); otherwise
+**Build.** `pip install akstream` installs a prebuilt wheel where one exists (Linux x86_64 / aarch64, macOS arm64; they
+bundle the compression libraries and read `root://` only where built with the XRootD client, see below); otherwise
 the extensions are compiled at install time (a C++17 compiler, nanobind and numpy fetched by pip; the compression
 libraries libdeflate, zstd, liblzma and liblz4, and for root:// the XRootD client, from the system). For a development
 install: `pip install -e .[test]`, `python setup.py build_ext --inplace`, or `./build.sh` (in place, the sources
@@ -179,7 +180,7 @@ differently) so its floating point matches numpy exactly.
 ## Tests
 
     pip install -e .[test,onnx]
-    pytest                                   # 253 tests: vs plain awkward / numpy on synthetic NanoAOD-like trees
+    pytest                                   # vs plain awkward / numpy on synthetic NanoAOD-like trees
 
 The tests that compare with ROOT itself (GenVector arithmetic) run when PyROOT is importable and are skipped otherwise.
 

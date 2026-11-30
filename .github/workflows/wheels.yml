@@ -1,5 +1,5 @@
-# Wheels for Linux (x86_64, aarch64) and macOS (arm64, and x86_64 cross-compiled on the Apple-silicon runner),
-# CPython 3.10-3.13, plus the sdist; each wheel is tested with the test suite (except the cross-compiled macOS one). On a published GitHub release, everything is uploaded to PyPI with trusted publishing
+# Wheels for Linux (x86_64, aarch64) and macOS (arm64), CPython 3.10-3.13, plus the sdist; each wheel is tested with
+# the test suite. On a published GitHub release, everything is uploaded to PyPI with trusted publishing
 # (configure the "pypi" environment and this workflow as a trusted publisher on pypi.org first).
 name: wheels
 
@@ -35,6 +35,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      # setup.py checks for the compression libraries even for the sdist
+      - run: sudo apt-get update && sudo apt-get install -y libdeflate-dev libzstd-dev liblzma-dev liblz4-dev
       - run: pipx run build --sdist
       - uses: actions/upload-artifact@v4
         with:

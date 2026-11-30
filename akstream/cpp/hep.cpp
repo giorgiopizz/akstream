@@ -1186,7 +1186,7 @@ Out<bool> segment_any(carray<bool> flags, carray<i64> counts) {
 // m.def with every argument accepting None (as pybind11, which hands None to the casters: a bool parameter reads it
 // as False, an array parameter as numpy.asarray(None, dtype)); positional only, as before (no argument names)
 template <typename>
-nb::arg none_arg() {
+auto none_arg() {  // auto: nanobind >= 2.11 types the flags (arg_t<...>), older ones return nb::arg
     return nb::arg().none();
 }
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "akstream"
-version = "0.1.1"
+version = "0.2.0"
 description = "Streaming, pandas-like analysis of ROOT trees with awkward arrays, native C++ ROOT I/O and sparse systematic variations"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -46,8 +46,9 @@ testpaths = ["tests"]
 filterwarnings = ["ignore::akstream.ApplyWarning"]
 
 [tool.cibuildwheel]
-# CPython 3.10-3.13 on manylinux (x86_64, aarch64) and macOS (arm64 native, x86_64 cross-compiled and not tested);
-# no PyPy / musllinux / Windows (the build flags are GCC / Clang ones)
+# CPython 3.10-3.13 on manylinux (x86_64, aarch64) and macOS (arm64); no PyPy / musllinux / Windows (the build flags
+# are GCC / Clang ones). The compression libraries come from the image (Linux) or Homebrew (macOS) and are copied into
+# the wheels by auditwheel / delocate
 build = "cp310-* cp311-* cp312-* cp313-*"
 skip = "*-musllinux_*"
 test-extras = ["test"]
@@ -59,8 +60,11 @@ archs = ["native"]  # each runner its own architecture: ubuntu-latest x86_64, ub
 # in an older image the test step would build them from source; the wheels run on el8 / el9 / lxplus / LCG
 manylinux-x86_64-image = "manylinux_2_28"
 manylinux-aarch64-image = "manylinux_2_28"
+before-all = "dnf install -y epel-release && dnf install -y libdeflate-devel libzstd-devel xz-devel lz4-devel"
 
 [tool.cibuildwheel.macos]
-archs = ["arm64", "x86_64"]
-test-skip = "*-macosx_x86_64"
-environment = { MACOSX_DEPLOYMENT_TARGET = "11.0" }
+# arm64 only: Homebrew's codec libraries are built for the runner's architecture and macOS version, which the wheel
+# therefore targets (an x86_64 cross-build has no x86_64 codecs to link)
+archs = ["arm64"]
+before-all = "brew install libdeflate zstd xz lz4"
+environment = { MACOSX_DEPLOYMENT_TARGET = "$(sw_vers -productVersion | cut -d. -f1).0", CPATH = "$(brew --prefix)/include", LIBRARY_PATH = "$(brew --prefix)/lib" }
