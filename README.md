@@ -165,14 +165,21 @@ pt cosh(eta), sums converted back to (pt, eta, phi, m), negative masses and phi 
 ROOT 6.40 on any CPU (the transcendental functions are the C math library's, not numpy's); ROOT 6.36 evaluates GenVector with fused multiply-adds on CPUs that have them, ~1e-16 relative, which
 disappears once the result is stored as float.
 
-**Build.** `pip install akstream` installs a prebuilt wheel where one exists (Linux x86_64 / aarch64, macOS arm64; they
-bundle the compression libraries and read `root://` only where built with the XRootD client, see below); otherwise
-the extensions are compiled at install time (a C++17 compiler, nanobind and numpy fetched by pip; the compression
-libraries libdeflate, zstd, liblzma and liblz4, and for root:// the XRootD client, from the system). For a development
-install: `pip install -e .[test]`, `python setup.py build_ext --inplace`, or `./build.sh` (in place, the sources
-compiled in parallel; the LCG_110 view has nanobind). The C++ is one extension, `akstream._core` (submodules `hep`,
-`exec`, `rows`, `io`), plus `akstream._xrootd` where the XRootD client is installed. The kernels
-are compiled
+**Install.** Linux only. `pip install akstream` installs a prebuilt wheel (x86_64 / aarch64, CPython 3.10-3.13; the
+compression libraries are inside); otherwise the extensions are compiled at install time (a C++17 compiler, nanobind
+and numpy fetched by pip, and the compression libraries libdeflate, zstd, liblzma and liblz4 from the system).
+
+**root://.** akstream uses the XRootD client of the `xrootd` Python package, a dependency: in an LCG view (or a conda
+environment with conda-forge's `xrootd`) it is already installed, so pip installs nothing more and akstream reads with
+the view's client, the one ROOT uses; in a plain venv / uv / micromamba environment pip installs the `xrootd` wheel,
+client and authentication plugins included. Kerberos, X509 proxies and tokens work as with `xrdcp` from that
+environment. XRootD 5 and 6 are supported (a plugin for each, `akstream._xrootd5` / `_xrootd6`, built from the
+client headers in `akstream/cpp/xrootd5`, `xrootd6`); `AKSTREAM_XRDCL=/path/to/libXrdCl.so.N` points to another
+client when no `xrootd` package is importable.
+
+**Build.** For a development install: `pip install -e .[test]`, `python setup.py build_ext --inplace`, or `./build.sh`
+(in place, the sources compiled in parallel; the LCG_110 view has nanobind). The C++ is one extension,
+`akstream._core` (submodules `hep`, `exec`, `rows`, `io`), plus the two `root://` plugins. The kernels are compiled
 without fused multiply-add (`-ffp-contract=off`) and without the sin + cos -> sincos fusion (glibc's `sincos` rounds
 differently) so its floating point matches numpy exactly.
 `AKSTREAM_STATIC_LIBSTDCXX=1` links libstdc++ statically (for a build used where the compiler runtime is absent).
@@ -188,5 +195,6 @@ The tests that compare with ROOT itself (GenVector arithmetic) run when PyROOT i
 
 BSD 3-Clause, see [LICENSE](LICENSE). akstream depends on awkward, numpy, hist, boost-histogram and
 cloudpickle (all BSD-3-Clause), is built with nanobind (BSD-3-Clause) and links the compression libraries
-libdeflate (MIT), zstd (BSD), liblzma (0BSD) and liblz4 (BSD-2), and for `root://` the XRootD client (LGPL-3) where it is
-installed. `akstream.root` is a C++ port of rootrs.
+libdeflate (MIT), zstd (BSD), liblzma (0BSD) and liblz4 (BSD-2); for `root://` it uses the XRootD client (LGPL-3) of
+the `xrootd` package, and `akstream/cpp/xrootd5`, `xrootd6` hold unmodified XRootD client headers (LGPL-3, with their
+license files). `akstream.root` is a C++ port of rootrs.

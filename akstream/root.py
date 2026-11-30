@@ -1,6 +1,6 @@
 """ROOT files: TTree reading and writing in C++ (akstream._core.io, ported from rootrs), with no ROOT and no uproot.
 
-    with aks.root.open("nano.root") as f:          # local, http://, or root:// (akstream._xrootd, the XRootD client)
+    with aks.root.open("nano.root") as f:          # local, http://, or root:// (the XRootD client, see _remote)
         t = f["Events"]                             # or "dir/tree;2"
         t.num_entries, t.keys(), t.typenames()      # {"Muon_pt": "var * float32", ...}
         a = t.arrays(["nMuon", "Muon_pt"], entry_start=0, entry_stop=100_000)
@@ -18,7 +18,12 @@ Written as uproot's mktree + extend do: numbers and bool as scalars, (n, k) arra
 with an int32 counter nx, records as one branch per field (field_name(name, field), X_field by default), their lists
 sharing the counter nX, strings as TLeafC; each extend() is one cluster (one basket per branch).
 """
+import builtins
+import ctypes
+import importlib
 import os
+import re
+import threading
 
 import awkward as ak
 import numpy as np
@@ -27,15 +32,59 @@ from ._core import io as _root
 from . import layouts as L
 
 _REMOTE = ("root://", "roots://", "xroot://")
+_XRDCL_MAJOR = {"3": 5, "6": 6}  # libXrdCl.so.<soname> -> XRootD major version (= the plugin akstream._xrootd<v>)
+_xrootd = {}
+_xrootd_lock = threading.Lock()
 
 
-def _remote():
-    """the capsule of akstream._xrootd's C table, or None when akstream was built without the XRootD client."""
-    try:
-        from . import _xrootd
-    except ImportError:
-        return None
-    return _xrootd.table()
+def _loaded_xrdcl():
+    """the path of the libXrdCl mapped into this process, or None."""
+    with builtins.open("/proc/self/maps") as f:
+        for line in f:
+            parts = line.split(None, 5)
+            if len(parts) == 6 and re.match(r"libXrdCl\.so\.\d", os.path.basename(parts[5].strip())):
+                return parts[5].strip()
+    return None
+
+
+def _remote(url):
+    """the capsule of the root:// C table (cpp/remote_abi.h) of akstream._xrootd5 / _xrootd6, loaded once.
+
+    The XRootD client is the one already in the process (ROOT, uproot), else $AKSTREAM_XRDCL (a path to
+    libXrdCl.so.N), else the one of the xrootd Python package (a dependency of akstream: pip's own copy, or the one of
+    an LCG view or a conda environment). It is promoted to the global symbol scope, where the plugin of its
+    major version, which is not linked to it, finds its symbols: one client per process, whatever loads it."""
+    with _xrootd_lock:
+        if "table" not in _xrootd:
+            _xrootd["table"] = _load_xrootd(url)
+        return _xrootd["table"]
+
+
+def _load_xrootd(url):
+    path = _loaded_xrdcl()
+    if path is None and not os.environ.get("AKSTREAM_XRDCL"):
+        try:
+            import pyxrootd.client  # noqa: F401 (the bindings of the xrootd package load their libXrdCl)
+        except ImportError as err:
+            raise OSError(f"{url}: root:// needs the XRootD client of the xrootd Python package (pip install "
+                          f"xrootd, or an LCG view), or AKSTREAM_XRDCL=/path/to/libXrdCl.so.N") from err
+        path = _loaded_xrdcl()
+    if path is None:
+        path = os.environ.get("AKSTREAM_XRDCL")
+        if not path:
+            raise OSError(f"{url}: the xrootd Python package loaded no libXrdCl; set "
+                          f"AKSTREAM_XRDCL=/path/to/libXrdCl.so.N")
+        try:
+            ctypes.CDLL(path, mode=os.RTLD_GLOBAL)
+        except OSError as err:
+            raise OSError(f"{url}: AKSTREAM_XRDCL={path}: {err}") from err
+    else:
+        ctypes.CDLL(path, mode=os.RTLD_GLOBAL | os.RTLD_NOLOAD)  # already loaded: its symbols made global
+    m = re.match(r"libXrdCl\.so\.(\d+)", os.path.basename(os.path.realpath(path)))
+    major = _XRDCL_MAJOR.get(m.group(1)) if m else None
+    if major is None:
+        raise OSError(f"{url}: {path} is not the XRootD client of XRootD 5 or 6 (libXrdCl.so.3 / .6)")
+    return importlib.import_module(f"akstream._xrootd{major}").table()
 
 
 def open(url, timeout=None):  # noqa: A001 (the module's verb, as uproot.open)
@@ -47,9 +96,7 @@ def open(url, timeout=None):  # noqa: A001 (the module's verb, as uproot.open)
 class File:
     def __init__(self, url, timeout=None):
         url = os.fspath(url) if isinstance(url, os.PathLike) else str(url)
-        remote = _remote() if url.startswith(_REMOTE) else None
-        if url.startswith(_REMOTE) and remote is None:
-            raise OSError(f"{url}: root:// needs akstream._xrootd, built where the XRootD client is installed")
+        remote = _remote(url) if url.startswith(_REMOTE) else None
         self.url = url
         self._f = _root.File(url, -1.0 if timeout is None else float(timeout), remote)
 

@@ -47,7 +47,7 @@ nb::object to_numpy(Buffer &buf, DType d, std::vector<size_t> shape) {
 
 std::shared_ptr<Source> open_source(const std::string &url, double timeout, nb::object remote) {
     if (url.rfind("root://", 0) == 0 || url.rfind("roots://", 0) == 0 || url.rfind("xroot://", 0) == 0) {
-        if (remote.is_none()) fail(url, ": root:// needs akstream._xrootd (akstream built with the XRootD client)");
+        if (remote.is_none()) fail(url, ": root:// needs the XRootD client (akstream.root loads it)");
         nb::capsule cap = nb::cast<nb::capsule>(remote);
         auto *vt = static_cast<const aks_remote *>(cap.data());
         if (!vt || vt->abi != AKS_REMOTE_ABI) fail(url, ": the remote-file plugin has another interface version");

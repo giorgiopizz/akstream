@@ -35,13 +35,11 @@ g++ -shared $O/_core$EXT.o $O/hep$EXT.o $O/exec$EXT.o $O/rows$EXT.o $O/io$EXT.o 
   -ldeflate -lzstd -llzma -l:liblz4.so.1 -lpthread -o akstream/_core$EXT
 echo built akstream/_core$EXT
 # root:// through the XRootD client, a separate extension so that akstream._core never needs it
-XRD_INC=${XRD_INC:-$(for d in ${CPLUS_INCLUDE_PATH//:/ } /usr/include; do [ -f $d/xrootd/XrdCl/XrdClFile.hh ] && { echo $d/xrootd; break; }; done)}
-XRD_LIB=${XRD_LIB:-$(for d in ${LD_LIBRARY_PATH//:/ } /usr/lib64; do ls $d/libXrdCl.so >/dev/null 2>&1 && { echo $d; break; }; done)}
-if [ -n "$XRD_INC" ] && [ -n "$XRD_LIB" ]; then
-  g++ -O2 -std=c++17 -fPIC -fvisibility=hidden -DNDEBUG -Wall -I$NB/include -I$PYINC -I$XRD_INC -Iakstream \
-    -c akstream/_xrootd.cpp -o $O/_xrootd$EXT.o
-  g++ -shared $O/_xrootd$EXT.o $O/nb_combined$EXT.o -L$XRD_LIB -lXrdCl -Wl,-rpath,$XRD_LIB -lpthread -o akstream/_xrootd$EXT
-  echo built akstream/_xrootd$EXT
-else
-  echo "no XRootD client headers: akstream._xrootd not built (root:// unavailable)"
-fi
+# one plugin per XRootD major version, from the vendored client headers, not linked to libXrdCl (akstream.root loads
+# the xrootd Python package's one first)
+for v in 5 6; do
+  g++ -O2 -std=c++17 -fPIC -fvisibility=hidden -DNDEBUG -Wall -I$NB/include -I$PYINC -Iakstream/cpp/xrootd$v -Iakstream \
+    -DAKS_XRD_MODULE=_xrootd$v -c akstream/_xrootd.cpp -o $O/_xrootd$v$EXT.o
+  g++ -shared $O/_xrootd$v$EXT.o $O/nb_combined$EXT.o -lpthread -o akstream/_xrootd$v$EXT
+  echo built akstream/_xrootd$v$EXT
+done

@@ -13,8 +13,11 @@
 - `hep.nth(x, k)` without `fill` gives `None` where there is no k-th object (`ak.pad_none(x, k + 1)[:, k]`); a
   selection treats `None` as failing and histograms / sums skip it.
 - ROOT files are read and written by akstream's own C++ (`akstream.root`), not uproot. Building from source needs the
-  compression libraries libdeflate, zstd, liblzma and liblz4 (the wheels bundle them); `root://` needs the XRootD
-  client at build time (`akstream._xrootd`). The extensions use nanobind instead of pybind11.
+  compression libraries libdeflate, zstd, liblzma and liblz4 (the wheels bundle them). The extensions use nanobind
+  instead of pybind11.
+- Linux only: wheels for x86_64 and aarch64 (no macOS wheels any more).
+- `xrootd` (the XRootD Python package) is a dependency: `root://` uses its client (XRootD 5 or 6), the one an LCG view
+  or a conda environment already has, or pip's wheel elsewhere; `AKSTREAM_XRDCL` selects another client.
 - Tracing of `aks.apply` and fusion are on by default; an `aks.apply` whose function traces to lazy operations emits
   an `aks.ApplyWarning` (it adds nothing).
 

@@ -1,0 +1,4 @@
+The XRootD client headers that akstream/_xrootd.cpp includes, unmodified, from the xrootd 5.8.0 source
+distribution (https://pypi.org/project/xrootd/5.8.0, src/): the oldest XRootD 5 release akstream supports. XRootD is
+LGPL-3.0-or-later (COPYING.LGPL, COPYING, LICENSE); akstream._xrootd5 is built from them and uses, at run time, the
+XRootD client (libXrdCl) of the installed xrootd Python package.

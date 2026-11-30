@@ -1,5 +1,7 @@
 include LICENSE README.md
 include akstream/_core.cpp akstream/_xrootd.cpp
 include akstream/cpp/*.cpp akstream/cpp/*.h akstream/cpp/streamerinfo.inc akstream/cpp/streamerinfo.bin
+recursive-include akstream/cpp/xrootd5 *
+recursive-include akstream/cpp/xrootd6 *
 recursive-include docs *.md
 recursive-include tests *.py

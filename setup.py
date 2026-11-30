@@ -3,8 +3,10 @@
     akstream._core    one extension, the sources in akstream/cpp/: the 4-vector and jagged kernels (_core.hep), the
                       fused-block interpreter (_core.exec), row sets and comparisons with nominal (_core.rows), ROOT
                       file reading and writing (_core.io; links libdeflate, zstd, liblzma and liblz4)
-    akstream._xrootd  root:// files, only where the XRootD client is installed (its headers and libXrdCl):
-                      XRD_INC / XRD_LIB point to them, AKSTREAM_NO_XROOTD=1 skips it
+    akstream._xrootd5, akstream._xrootd6
+                      root:// files through the XRootD client of XRootD 5 / 6: built from the client headers in
+                      akstream/cpp/xrootd5, xrootd6 and not linked to libXrdCl (akstream.root loads the one of the
+                      installed xrootd Python package before importing the plugin of its version)
 
 Everything is compiled without fused multiply-add and without the sin + cos -> sincos fusion, so that the kernels round
 as the numpy formulas they replace (the I/O code does no arithmetic these change). AKSTREAM_STATIC_LIBSTDCXX=1 links libstdc++ statically (for a build used where the
@@ -54,19 +56,6 @@ def library(name):
     return found if os.path.isabs(found) else f"-l:{found}"
 
 
-def xrootd():
-    """(include dir, lib dir) of the XRootD client, or None."""
-    if os.environ.get("AKSTREAM_NO_XROOTD") == "1":
-        return None
-    dirs = [os.environ.get("XRD_INC")] + [p for v in ("CPLUS_INCLUDE_PATH", "CPATH") for p in
-                                          os.environ.get(v, "").split(":")] + ["/usr/include", "/usr/local/include"]
-    inc = next((os.path.join(d, "xrootd") for d in dirs if d and
-                os.path.exists(os.path.join(d, "xrootd", "XrdCl", "XrdClFile.hh"))), None)
-    libs = [os.environ.get("XRD_LIB")] + os.environ.get("LD_LIBRARY_PATH", "").split(":") + ["/usr/lib64", "/usr/lib"]
-    lib = next((d for d in libs if d and os.path.exists(os.path.join(d, "libXrdCl.so"))), None)
-    return (inc, lib) if inc and lib else None
-
-
 def streamer_include():
     """akstream/cpp/streamerinfo.inc: the StreamerInfo record (streamerinfo.bin, made by tools/gen_streamers.py with
     ROOT) as a C array, for rootio.h (build.sh writes it too)."""
@@ -85,11 +74,11 @@ extensions = [
     nanobind_extension("akstream._core", CORE, include_dirs=[numpy.get_include()],
                        flags=EXACT + ["-fno-builtin-sin", "-fno-builtin-cos", "-fno-builtin-sincos"],
                        link=[library(n) for n in ("deflate", "zstd", "lzma", "lz4")] + ["-lpthread"]),
+] + [
+    # the XrdCl symbols stay undefined: resolved by the libXrdCl that akstream.root loads globally first
+    nanobind_extension(f"akstream._xrootd{v}", ["akstream/_xrootd.cpp"], include_dirs=[f"akstream/cpp/xrootd{v}"],
+                       flags=[f"-DAKS_XRD_MODULE=_xrootd{v}"], link=["-lpthread"])
+    for v in (5, 6)
 ]
-xrd = xrootd()
-if xrd is not None:
-    inc, lib = xrd
-    extensions.append(nanobind_extension("akstream._xrootd", ["akstream/_xrootd.cpp"], include_dirs=[inc],
-                                         link=[f"-L{lib}", "-lXrdCl", f"-Wl,-rpath,{lib}", "-lpthread"]))
 
 setup(ext_modules=extensions)

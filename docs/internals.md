@@ -1,7 +1,7 @@
 # akstream internals: where the code is
 
-About 9,000 lines of Python in 17 modules and 5,400 of C++ (one extension, `akstream._core`, plus the optional
-`akstream._xrootd`). The split: what runs per element or per byte is C++ (ROOT I/O and the codecs, histogram
+About 9,000 lines of Python in 17 modules and 5,400 of C++ (one extension, `akstream._core`, plus the `root://`
+plugins `akstream._xrootd5` / `_xrootd6`). The split: what runs per element or per byte is C++ (ROOT I/O and the codecs, histogram
 serialisation, the jagged gathers and 4-vector loops, the row-set merges, the fused-block interpreter); the graph,
 the planning and the variation engine are Python, which costs about 5 % of a run at the default chunk size (the rest is
 numpy, awkward and the C++ kernels). Reading order for someone new: `frame.py` → `expr.py` → `graph.py` →
@@ -38,8 +38,8 @@ numpy, awkward and the C++ kernels). Reading order for someone new: `frame.py` �
 | `vector.py` | 330 | `akstream.vector`: `P4` (lazy mass / pt / eta / phi), `RootP4` (ROOT GenVector arithmetic), `add`, `collins_soper`, `delta_phi`, `delta_r` |
 | **C++** (below) | | |
 | `_core.cpp`, `cpp/common.h` | 40 | `akstream._core`: one submodule per source |
-| `cpp/io.cpp`, `cpp/rootio.h`, `cpp/sources.h`, `cpp/hist.h` | 3650 | `_core.io`, ROOT I/O (a port of rootrs): TFile / TKey / TDirectory, the TTree / TBranch / TLeaf streamers, TBasket planning and one-pass parallel decompression into numpy buffers, the codecs (zlib via libdeflate, LZMA, LZ4 + XXH64, ZSTD), the streamed TTree writer (one cluster per `extend`, TLeafC strings), TH1/TH2/TH3/THnD streaming (byte-identical to ROOT 6.40), string branches as Python str; sources: mmap (pages released after each read), plain HTTP (range GETs, keep-alive, redirects, per-request timeout), `root://` through `_xrootd` |
-| `_xrootd.cpp`, `cpp/remote_abi.h` | 130 | `akstream._xrootd`: XrdCl vector reads, handed to `_core.io` as a C table in a capsule (so `_core` never links XRootD) |
+| `cpp/io.cpp`, `cpp/rootio.h`, `cpp/sources.h`, `cpp/hist.h` | 3650 | `_core.io`, ROOT I/O (a port of rootrs): TFile / TKey / TDirectory, the TTree / TBranch / TLeaf streamers, TBasket planning and one-pass parallel decompression into numpy buffers, the codecs (zlib via libdeflate, LZMA, LZ4 + XXH64, ZSTD), the streamed TTree writer (one cluster per `extend`, TLeafC strings), TH1/TH2/TH3/THnD streaming (byte-identical to ROOT 6.40), string branches as Python str; sources: mmap (pages released after each read), plain HTTP (range GETs, keep-alive, redirects, per-request timeout), `root://` through the `_xrootd5` / `_xrootd6` plugin |
+| `_xrootd.cpp`, `cpp/remote_abi.h`, `cpp/xrootd5`, `cpp/xrootd6` | 130 | `akstream._xrootd5` / `_xrootd6`: XrdCl vector reads, handed to `_core.io` as a C table in a capsule (so `_core` never links XRootD); compiled once per XRootD major version against the vendored client headers of its oldest supported release, not linked to libXrdCl: `root._remote` loads the client of the `xrootd` package (or the one already in the process) into the global symbol scope and imports the plugin of its version |
 | `cpp/hep.cpp` | 1265 | `_core.hep`: the event loops and gathers (table below) |
 | `cpp/rows.cpp` | 325 | `_core.rows`: merges over sorted row ids (member, difference, intersect, positions, union) and the comparisons with nominal |
 | `cpp/exec.cpp` | 265 | `_core.exec`: the fused-block interpreter, calling numpy's own ufunc inner loops block by block |
@@ -71,7 +71,7 @@ that change few rows are stacked into one phase-2 pass; jagged operations on the
 One nanobind extension built from `_core.cpp` and `cpp/{hep,exec,rows,io}.cpp`, one submodule each (`_core.hep`,
 `_core.exec`, `_core.rows`, `_core.io`); `cpp/common.h` holds what they share. Every source is compiled with the same
 flags (setup.py, or `./build.sh` for an in-place build): no fused multiply-add, no fast math, no builtin sin / cos /
-sincos. `akstream._xrootd` (root://) is a separate extension because it links the XRootD client.
+sincos. The `root://` plugins are separate extensions so that `_core` never depends on XRootD, and two of them because the client's C++ ABI differs between XRootD 5 (`libXrdCl.so.3`) and 6 (`libXrdCl.so.6`).
 
 `_core.hep` has ten event loops, the jagged-layout gathers, and the C math library elementwise (argument
 conversions as the former pybind11 module's: array_t<T, c_style | forcecast>). Every

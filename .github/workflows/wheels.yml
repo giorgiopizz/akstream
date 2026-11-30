@@ -1,4 +1,4 @@
-# Wheels for Linux (x86_64, aarch64) and macOS (arm64), CPython 3.10-3.13, plus the sdist; each wheel is tested with
+# Wheels for Linux (x86_64, aarch64), CPython 3.10-3.13, plus the sdist; each wheel is tested with
 # the test suite. On a published GitHub release, everything is uploaded to PyPI with trusted publishing
 # (configure the "pypi" environment and this workflow as a trusted publisher on pypi.org first).
 name: wheels
@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@v5
       - uses: pypa/cibuildwheel@v2.23.3

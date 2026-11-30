@@ -1,8 +1,12 @@
-// akstream._xrootd: root:// files for akstream._core.io, through the XRootD client (XrdCl).
+// akstream._xrootd5 / _xrootd6: root:// files for akstream._core.io, through the XRootD client (XrdCl) of XRootD 5 or 6.
 //
-// A separate extension (it links libXrdCl) that hands akstream._core.io the C table of cpp/remote_abi.h in a capsule.
-// fetch() is one vector read per group of at most 1024 pieces (the kXR_readv limit), each piece at most 2 MB (larger
-// ranges are split); the timeout is XrdCl's per-request timeout in whole seconds.
+// A separate extension that hands akstream._core.io the C table of cpp/remote_abi.h in a capsule. It is compiled twice,
+// against the headers of the oldest supported release of each major version (cpp/xrootd5, cpp/xrootd6), with the
+// module name in AKS_XRD_MODULE, and is not linked to libXrdCl: akstream.root first loads the libXrdCl of the installed
+// xrootd Python package into the global symbol scope, then imports the plugin of its major version, so that akstream,
+// ROOT and uproot share one XRootD client in a process. fetch() is one vector read per group of at most 1024 pieces
+// (the kXR_readv limit), each piece at most 2 MB (larger ranges are split); the timeout is XrdCl's per-request timeout
+// in whole seconds.
 #include <nanobind/nanobind.h>
 
 #include <XrdCl/XrdClFile.hh>
@@ -93,18 +97,33 @@ int x_fetch(void *p, size_t n, const uint64_t *off, const uint64_t *len, uint8_t
     return 0;
 }
 
+// Close is asynchronous, so that it never blocks: the XRootD Python bindings (XRootD.client, imported by uproot and
+// fsspec-xrootd) stop the client's threads in an atexit handler, and a synchronous Close of a file that Python frees
+// after it (at interpreter exit) would wait forever. The handle is deleted when the reply arrives; when the client is
+// stopped it never does, and the handle is left to the exiting process (a read-only file: nothing to lose).
+struct CloseHandler : XrdCl::ResponseHandler {
+    Handle *h;
+    explicit CloseHandler(Handle *h) : h(h) {}
+    void HandleResponse(XrdCl::XRootDStatus *status, XrdCl::AnyObject *response) override {
+        delete status;
+        delete response;
+        delete h;
+        delete this;
+    }
+};
+
 void x_close(void *p) {
     auto *h = static_cast<Handle *>(p);
-    XrdCl::XRootDStatus st = h->file.Close(h->timeout);  // a read-only file: nothing to lose
-    (void)st;
-    delete h;
+    auto *handler = new CloseHandler(h);
+    XrdCl::XRootDStatus st = h->file.Close(handler, h->timeout);
+    if (!st.IsOK()) delete handler;  // not sent: the handle is left as it is (its destructor would close again)
 }
 
 const aks_remote kTable = {AKS_REMOTE_ABI, x_open, x_size, x_fetch, x_close};
 
 }  // namespace
 
-NB_MODULE(_xrootd, m) {
+NB_MODULE(AKS_XRD_MODULE, m) {
     m.doc() = "root:// files for akstream._core.io through the XRootD client";
     m.def("table", [] { return nb::capsule(&kTable, "akstream.remote"); });
 }

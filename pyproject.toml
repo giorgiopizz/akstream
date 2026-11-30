@@ -10,14 +10,14 @@ readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "Giorgio Pizzati" }]
 requires-python = ">=3.10"
-dependencies = ["awkward>=2.8", "numpy>=1.26", "hist>=2.7", "boost-histogram>=1.3", "cloudpickle"]
+# xrootd: the XRootD client for root:// (pip's wheel, or the one an LCG view or a conda environment already has)
+dependencies = ["awkward>=2.8", "numpy>=1.26", "hist>=2.7", "boost-histogram>=1.3", "cloudpickle", "xrootd>=5.8"]
 keywords = ["HEP", "ROOT", "awkward", "dataframe", "systematics", "NanoAOD"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
     "License :: OSI Approved :: BSD License",
     "Operating System :: POSIX :: Linux",
-    "Operating System :: MacOS",
     "Programming Language :: C++",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
@@ -39,6 +39,7 @@ test = ["pytest", "pandas", "pyarrow", "vector", "uproot>=5.6"]  # uproot: the i
 
 [tool.setuptools]
 packages = ["akstream"]
+include-package-data = false  # the C++ sources and vendored headers go into the sdist only (MANIFEST.in)
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -46,9 +47,9 @@ testpaths = ["tests"]
 filterwarnings = ["ignore::akstream.ApplyWarning"]
 
 [tool.cibuildwheel]
-# CPython 3.10-3.13 on manylinux (x86_64, aarch64) and macOS (arm64); no PyPy / musllinux / Windows (the build flags
-# are GCC / Clang ones). The compression libraries come from the image (Linux) or Homebrew (macOS) and are copied into
-# the wheels by auditwheel / delocate
+# CPython 3.10-3.13 on manylinux (x86_64, aarch64): Linux only (no macOS, PyPy, musllinux or Windows). The compression
+# libraries come from the image and are copied into the wheels by auditwheel; the XRootD client is not (the xrootd
+# dependency brings it), and xrootd-server is there for the root:// tests
 build = "cp310-* cp311-* cp312-* cp313-*"
 skip = "*-musllinux_*"
 test-extras = ["test"]
@@ -60,11 +61,5 @@ archs = ["native"]  # each runner its own architecture: ubuntu-latest x86_64, ub
 # in an older image the test step would build them from source; the wheels run on el8 / el9 / lxplus / LCG
 manylinux-x86_64-image = "manylinux_2_28"
 manylinux-aarch64-image = "manylinux_2_28"
-before-all = "dnf install -y epel-release && dnf install -y libdeflate-devel libzstd-devel xz-devel lz4-devel"
+before-all = "dnf install -y epel-release && dnf install -y libdeflate-devel libzstd-devel xz-devel lz4-devel xrootd-server"
 
-[tool.cibuildwheel.macos]
-# arm64 only: Homebrew's codec libraries are built for the runner's architecture and macOS version, which the wheel
-# therefore targets (an x86_64 cross-build has no x86_64 codecs to link)
-archs = ["arm64"]
-before-all = "brew install libdeflate zstd xz lz4"
-environment = { MACOSX_DEPLOYMENT_TARGET = "$(sw_vers -productVersion | cut -d. -f1).0", CPATH = "$(brew --prefix)/include", LIBRARY_PATH = "$(brew --prefix)/lib" }

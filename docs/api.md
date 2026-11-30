@@ -52,6 +52,10 @@ aks.read_root(files, tree="Events", step=200_000, entry_start=0, entry_stop=None
 | `remote_strategy`, `retries`, `retry_delay` | what to do with chunks that cannot be read (see [below](#unreadable-chunks-remote-files)) |
 | `timeout` | seconds per request to the file server (see [below](#timeout)); `None`: no limit (XRootD's own for `root://`) |
 
+`root://` files are read with the XRootD client of the `xrootd` Python package (installed with akstream, or the one of
+an LCG view or a conda environment): one already loaded in the process (by ROOT or uproot) is used as is, and
+`AKSTREAM_XRDCL=/path/to/libXrdCl.so.N` selects another. XRootD 5 and 6 are supported.
+
 Only the branches that the booked results need are read. `df.branches`, `df.dtypes` and `df.collections` describe
 the tree; `df.entry` is the entry number in its file (`rdfentry_`).
 
