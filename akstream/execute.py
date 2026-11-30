@@ -4,6 +4,7 @@ The variations are evaluated on top of it by fused.py (SubContext: the affected 
 """
 import operator
 import sys
+import time
 import types
 
 import awkward as ak
@@ -139,8 +140,11 @@ class ChunkContext:
     """nominal values of one chunk. With `subst` (node id -> node) it evaluates a variation by brute force (every
     affected node recomputed on every row): the reference the variation engine is validated against."""
 
-    def __init__(self, chunk, subst=None, consumers=None):
+    phase = "nominal"  # a variation pass: "variation" (the opaque-call counters)
+
+    def __init__(self, chunk, subst=None, consumers=None, stats=None):
         self.chunk = chunk
+        self.stats = stats  # the run's stats: opaque calls counted there (None: not counted, e.g. brute force)
         self.n = chunk.n
         self.values = {}
         self._remaining = dict(consumers) if consumers is not None else None
@@ -268,6 +272,13 @@ class ChunkContext:
             return node.value_for(ds.sample_of(self.chunk.path) if hasattr(ds, "sample_of") else None)
         if isinstance(node, Call):
             args, kwargs = _call_args(node, self.value)
+            if node.opaque is not None and self.stats is not None:
+                t0 = time.perf_counter()
+                out = _check_length(node, R.normalize(_apply(node.fn, args, kwargs)), self.size(node.space))
+                key = f"opaque.{node.id}.{self.phase}"
+                self.stats[key + "_rows"] += self.size(node.space)
+                self.stats[key + "_seconds"] += time.perf_counter() - t0
+                return out
             return _check_length(node, R.normalize(_apply(node.fn, args, kwargs)), self.size(node.space))
         if isinstance(node, Take):
             return R.take(self.value(node.parent), self.local_index(node.space))

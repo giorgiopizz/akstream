@@ -584,6 +584,8 @@ double cosh_(double x) { return std::cosh(x); }
 double log_(double x) { return std::log(x); }
 double atan2_(double y, double x) { return std::atan2(y, x); }
 double hypot_(double x, double y) { return std::hypot(x, y); }
+double exp_(double x) { return std::exp(x); }
+double pow_(double x, double y) { return std::pow(x, y); }
 }  // namespace
 
 // m = sqrt(|E^2 - p^2|) with the sign of E^2 - p^2 (ROOT's convention for space-like vectors)
@@ -1258,6 +1260,8 @@ void akstream::init_hep(nb::module_ m) {
     def(m, "log", &libm1<log_>);
     def(m, "atan2", &libm2<atan2_>);
     def(m, "hypot", &libm2<hypot_>);
+    def(m, "exp", &libm1<exp_>);
+    def(m, "pow", &libm2<pow_>);
     def(m, "p4_cartesian", &p4_cartesian);
     def(m, "p4_mass", &p4_mass);
     def(m, "p4_angles", &p4_angles);

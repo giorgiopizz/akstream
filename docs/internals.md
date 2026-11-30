@@ -16,12 +16,15 @@ numpy, awkward and the C++ kernels). Reading order for someone new: `frame.py` â
 | `frame.py` | 790 | `Frame`: column lookup, `define` / `filter` / `eval` / `vary` / `apply` / `report` / result booking; the collection view (`FrameCollection`) and field assignment; the C++ â†’ Python expression translation (`&&`, `!`, `? :`, double literals) |
 | `expr.py` | 460 | `Expr` (a lazy column: operators, numpy protocols), `Collection` (fields, masks, indices, `p4`), `call()` = node construction with hash-consing |
 | `infer.py` | 90 | row masks vs object masks: an expression evaluated on zero-length inputs at booking time |
+| `external.py` | 170 | `aks.elementwise` (element-wise kernels of flat arrays) and `aks.correction` (correctionlib): jagged inputs flattened, per-row ones repeated, declared input types; opaque nodes the engine counts |
+| `eager_mode.py` | 190 | `aks.eager` / `aks.value`: a `ChunkContext` per dataset on its first chunk, nodes computed at `Expr` creation (not while `aks.apply` traces), variations by brute force on demand |
+| `explain.py` | 230 | `aks.explain`: the plan as text (after the fusion rewrite, restored after), `analyze=True` with the opaque calls' rows and seconds |
 | **graph and planning** | | |
 | `graph.py` | 220 | node kinds (`Source`, `Call`, `Take`, `Zip`), row spaces (a selection = a space with a mask), graph walks |
-| `engine.py` | 650 | `compute()`: the plan (affected nodes per variation, batches of variations, what can be freed), the chunk loop, workers, `aks.varied`, validation (brute force; bit for bit in exact mode) |
+| `engine.py` | 650 | `compute()`: the plan (affected nodes per variation, batches of variations, what can be freed), the chunk loop, workers, `aks.varied`, validation (brute force) |
 | **evaluation** | | |
 | `execute.py` | 280 | `ChunkContext` (nominal values of a chunk, row indices of each space, freeing), `_apply` (calls the node function, with the jagged fast paths) |
-| `fused.py` | 910 | the variation engine: phase 1 (rows that change), phase 2 (recompute on those rows, several variations stacked within a memory budget), the direct pass (dense variations), histogram and file corrections, the exact fills |
+| `fused.py` | 910 | the variation engine: phase 1 (rows that change), phase 2 (recompute on those rows, several variations stacked within a memory budget), the direct pass (dense variations), histogram and file corrections |
 | `fuse.py` | 500 | element-wise groups of nodes rewritten into one block program (`_core.exec`) |
 | `rows.py` | 330 | row-id set operations and row-wise take / concat / combine / compare for numpy, awkward and dict values (`_core.rows`) |
 | `jagged.py` | 500 | fast paths for the `var * number` layout: elementwise ops, masks, integer indices, row gathers, `argsort` / `sum` / `any` / `all` / `num`, on the flat numpy contents (`_core.hep`) |

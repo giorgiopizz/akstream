@@ -52,6 +52,9 @@ class Node:
         self.variations = {}
         self.checkpoint = False  # aks.checkpoint: compared with nominal under a variation, a boundary of recomputation
         self.expensive = False  # cut off its inputs before recomputing it (DNNs, user functions)
+        # a call akstream cannot see into: "apply" (a user function that did not trace), "onnx", "correction"
+        # (correctionlib); aks.explain lists them, and the engine counts their rows and time (last_stats["opaque"])
+        self.opaque = None
         # not one value per row of its space: an intermediate such as ak.flatten(x) (the objects of every row), only
         # used to compute row values again (ak.unflatten(..., counts)); never selected, compared or booked
         self.unaligned = False

@@ -113,24 +113,12 @@ def test_variation_names(events_file):
     assert set(out["mj"]) == {"nominal", "jer4:up", "jer4:down", "jes:up", "jes:down"}  # no weight
 
 
-@pytest.mark.parametrize("opts", [dict(), dict(validate=100), dict(exact=True), dict(exact=True, validate=100),
-                                  dict(step=20_000), dict(step=777), dict(step=777, exact=True, validate=100),
-                                  dict(batch_rows=1), dict(batch_rows=10_000_000)],
-                         ids=["fused", "fused-validate", "exact", "exact-validate", "one-chunk", "small-chunks",
-                              "small-chunks-exact-validate", "unstacked", "stacked-all"])
+@pytest.mark.parametrize("opts", [dict(), dict(validate=100), dict(step=20_000), dict(step=777),
+                                  dict(step=777, validate=100), dict(batch_rows=1), dict(batch_rows=10_000_000)],
+                         ids=["fused", "fused-validate", "one-chunk", "small-chunks", "small-chunks-validate",
+                              "unstacked", "stacked-all"])
 def test_matches_full_recomputation(events_file, raw, opts):
     check(run(events_file, **opts), raw)
-
-
-def test_exact_mode_is_bitwise_brute_force(events_file):
-    """exact=True fills every row: chunk by chunk, bit for bit the fill of each variation evaluated as its own nominal
-    pass (compute(validate=...) checks that with array_equal on every chunk); the default mode equals it up to the
-    float summation order of the corrections."""
-    exact = run(events_file, exact=True, validate=10_000)
-    sparse = run(events_file)
-    for name in ("ht", "score", "jetpt"):
-        for v, h in exact[name].items():
-            assert np.allclose(h.view(flow=True).value, sparse[name][v].view(flow=True).value, rtol=1e-12)
 
 
 def test_sparse_variation_recomputes_few_rows(events_file):
@@ -187,8 +175,7 @@ def test_variation_attached_in_a_selection(events_file, raw):
     np.testing.assert_allclose(got["extra:up"].values(), 2 * got["nominal"].values(), rtol=1e-12)
 
 
-@pytest.mark.parametrize("exact", [False, True])
-def test_apply_when_trigger(events_file, raw, exact):
+def test_apply_when_trigger(events_file, raw):
     """apply(when=...): recomputed only where the selected jets move, still exact (validated by brute force)."""
     def ht_selected(pt, eta):
         sel = (pt > 30) & (abs(eta) < 2.5)
@@ -199,7 +186,7 @@ def test_apply_when_trigger(events_file, raw, exact):
     keep = (df.Jet.pt > 30) & (abs(df.Jet.eta) < 2.5)
     df["ht"] = aks.apply(ht_selected, df.Jet.pt, df.Jet.eta, when=[keep, df.Jet.pt[keep]])
     h = aks.varied(df.hist("ht", bins=30, range=(0, 600)))
-    got = aks.compute(h, validate=100, exact=exact)[0]
+    got = aks.compute(h, validate=100)[0]
     for v, pt in (("nominal", raw.Jet.pt), ("jer4:up", raw.Jet.pt_jer4_up), ("jes:down", raw.Jet.pt_jes_down)):
         sel = (pt > 30) & (abs(raw.Jet.eta) < 2.5)
         ref = np.histogram(ak.to_numpy(ak.sum(pt[sel], axis=1)), bins=30, range=(0, 600))[0]
@@ -307,14 +294,13 @@ def test_vary_errors(events_file):
         df.vary("w", up="genWeight * 3.0", name="pu")
 
 
-@pytest.mark.parametrize("exact", [False, True])
-def test_checkpoint_is_a_recomputation_boundary(events_file, raw, exact):
+def test_checkpoint_is_a_recomputation_boundary(events_file, raw):
     """aks.checkpoint(e): what reads e is recomputed only where e changes; the histograms are unchanged (validated)."""
     df = aks.read_root(events_file, step=4_000)
     df.vary("Jet_pt", up="Jet_pt_jer4_up", down="Jet_pt_jer4_down", name="jer4")
     ht = aks.checkpoint(aks.sum(df.Jet.pt[df.Jet.pt > 30], axis=1))
     df["s"] = np.tanh(ht / 300.0) * df.mll
-    got = aks.compute(aks.varied(df.hist("s", bins=20, range=(0, 200))), validate=100, exact=exact)[0]
+    got = aks.compute(aks.varied(df.hist("s", bins=20, range=(0, 200))), validate=100)[0]
     for v, pt in (("nominal", raw.Jet.pt), ("jer4:up", raw.Jet.pt_jer4_up), ("jer4:down", raw.Jet.pt_jer4_down)):
         ref_ht = ak.to_numpy(ak.sum(pt[pt > 30], axis=1))
         ref = np.histogram(np.tanh(ref_ht / 300.0) * ak.to_numpy(raw.mll), bins=20, range=(0, 200))[0]

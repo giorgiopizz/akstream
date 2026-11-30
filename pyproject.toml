@@ -42,6 +42,8 @@ packages = ["akstream"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# the apply tests trace on purpose (test_explain.py checks the warning itself)
+filterwarnings = ["ignore::akstream.ApplyWarning"]
 
 [tool.cibuildwheel]
 # CPython 3.10-3.13 on manylinux (x86_64, aarch64) and macOS (arm64 native, x86_64 cross-compiled and not tested);

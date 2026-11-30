@@ -29,6 +29,7 @@ import ast
 import awkward as ak
 import numpy as np
 
+from . import eager_mode as _eager
 from . import results as res
 from .expr import Collection, Expr, call, implicit_space, lift_into, source_expr, take
 from .graph import Call, Space, Source
@@ -561,11 +562,15 @@ class Frame:
         where = "root" if self._space.is_root else f"selection {self._space.id}"
         from .io import ArraysDataset
         source = "in-memory arrays" if isinstance(self._dataset, ArraysDataset) else f"{len(self._dataset.files)} files"
+        if _eager.ON:
+            n, total, at = _eager.rows(self._space)
+            where += f": {n} of {total} rows on {at}"
         return f"Frame({source}, {where}, columns={self.columns})"
 
 
 class _ChunkFunction:
     """fn(chunk dict, **kwargs) called with positional column values (what aks.apply passes)."""
+    _akstream_chunk = True  # an ApplyWarning points at the Frame.apply call
 
     def __init__(self, fn, keys, kwargs, name):
         self.fn, self.keys, self.kwargs = fn, keys, kwargs

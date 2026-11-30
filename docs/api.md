@@ -28,6 +28,7 @@ print(vbf.report())       # cutflow
 
 Contents: [Reading](#reading) · [Columns](#columns-and-expressions) · [Collections](#collections) ·
 [Selections](#selections) · [Variations](#variations) · [Results](#results) · [Running](#running) ·
+[Debugging: eager mode](#debugging-eager-mode) ·
 [User functions](#user-functions) · [4-vectors](#4-vectors-akstreamvector) · [HEP kernels](#hep-kernels-akstreamhep) ·
 [RDataFrame compatibility](#reproducing-rdataframe-bit-for-bit) · [Rules](#rules) · [Not supported yet](#not-supported-yet)
 
@@ -380,15 +381,14 @@ with aks.root.recreate("histos.root") as f:
 ## Running
 
 ```python
-aks.compute(*results, workers=1, validate=0, exact=False, max_entries=None, read_ahead="auto", ...) -> [values]
+aks.compute(*results, workers=1, validate=0, max_entries=None, read_ahead="auto", ...) -> [values]
 result.value      # computes every result booked on the dataset that is not done yet (one pass, as RDataFrame)
 ```
 
 | option | |
 |---|---|
 | `workers` | processes (spawned; the graph is sent with cloudpickle); chunks are split into contiguous tasks, results merged; files: one part per task |
-| `validate=k` | on the first `k` chunks, also evaluate every variation by brute force and check the histograms agree |
-| `exact` | fill each varied histogram with every row of its selection (nominal values where nothing changed): bitwise equal to a full recomputation; the default (nominal + a correction on the changed rows) differs by float summation order only, ~1e-14 relative |
+| `validate=k` | on the first `k` chunks, also evaluate every variation by brute force and check the histograms agree (a varied histogram is nominal + a correction on the rows that change: equal to a full recomputation up to float summation order, ~1e-15 relative) |
 | `max_entries` | stop after this many entries |
 | `read_ahead` | read the next chunk in a background thread: `"auto"` (when at least two cores are available), an int, or 0 |
 | `batch_rows` | stacking of the variations that replace the same branches (see the docstring) |
@@ -396,32 +396,107 @@ result.value      # computes every result booked on the dataset that is not done
 
 `aks.last_stats` holds timings of the last run (read, nominal, variations, rows recomputed).
 
-## User functions
-
-**Chunk functions** (the usual shape of awkward analysis code):
+## Debugging: eager mode
 
 ```python
-def build_jets(chunk, wp):                     # chunk: {"Jet_pt": array, ...}, one entry per event
-    ...
-    return {"njet": njet, "mjj": mjj}           # one entry per event, numpy or awkward
-
-df = df.apply(build_jets, ["Jet_pt", "Jet_eta"], wp=0.3)     # a new frame with columns njet, mjj
-df = df.apply(build_jets, {"pt": "Jet_pt", "eta": df.Jet.eta}, outputs=["njet", "mjj"], prefix="j_")
+aks.eager()                       # on: every column defined from now on is also computed at once
+df = aks.read_root("skims/*.root", step=200_000)
+df["ht"] = aks.sum(df.Jet.pt[df.Jet.pt > 25], axis=1)   # computed now, on the first chunk: an error raises here
+df.ht                             # Expr(...) on entries [0, 200000) of skims/a.root, 200000 rows: [312.5 87.1 ...]
+sel = df.filter(df.mll > 110)     # Frame(..., selection 7: 41250 of 200000 rows on entries [0, 200000) of ...)
+aks.value(sel.ht)                 # numpy / awkward values of a column or collection (also without eager mode)
+aks.value(sel.ht, variation="jes:up")
+with aks.eager(entries=1000): ... # only the first 1000 entries; sample="DY": the first chunk of that sample
+aks.eager(False)                  # off; AKSTREAM_EAGER=1 (or =<entries>) switches it on at import
 ```
 
-`outputs` defaults to the keys returned on the first 200 rows (or one name when fn returns an array). Under a
-variation, fn is called only on the rows whose inputs change. `when=[columns]`: only the rows where those columns
-change trigger a recomputation (e.g. the selected jets, for a function that reads all the jets but uses only the
-selected ones); this is a promise about fn, checked by `compute(validate=...)`.
+Eager mode evaluates on one chunk, the first of the input (all `step` entries of it, the chunk `compute()` processes
+first), the same values `compute()` gets there: branches are read when first needed, each node once (values are kept
+per dataset, so memory grows with the number of columns looked at). The graph is the one lazy mode builds (an
+`aks.apply` traces as without eager mode), so the same code then runs unchanged over every file with `compute()`; the
+rules stay those of lazy columns (no truth value, no `len`). What changes:
 
-**Column functions**: `aks.apply(fn, *columns, when=None, **kwargs)` -> a lazy column of `fn(*values, **kwargs)`
-(an array, or a dict of arrays: `e["name"]`). `aks.onnx(path, inputs, output=0, transform=None)` scores an ONNX model
-on stacked float32 inputs. Both are treated as expensive: under a variation their inputs are compared with nominal
-first and only the rows that really changed are recomputed.
+| | |
+|---|---|
+| errors | raised on the line that defines the column (with a note naming the chunk), not inside `compute()` |
+| `repr` | an `Expr` / collection shows its values on the chunk; a `Frame` its rows there |
+| variations | nominal values; `aks.value(x, variation="jes:up")` evaluates one by brute force on demand |
+| results | not filled eagerly (`df.hist`, `df.sum`): their columns are |
+| sums in expressions | `df.genWeight / df.sum("genWeight")` uses the sum over the eager chunk (a `RuntimeWarning` says so) |
+| attributes | `x.pt` on a record column, a method before its call: computed by the operation that uses them |
+
+## External functions: correctionlib, kernels, ONNX
+
+Write analysis code with lazy columns: operators, numpy ufuncs, the row-local numpy functions (`np.where`, `np.clip`,
+`np.searchsorted`, ...), awkward functions (`ak.argmin(x, axis=1)`, `ak.local_index`, `ak.mask`, nested broadcasting
+with `x[:, :, None]`), `akstream.hep` and `akstream.vector`. A function written that way works on frame columns (it
+builds graph nodes: fused, recomputed per row under variations, visible to `aks.explain`) and on arrays alike. What
+lazy columns cannot express is called through a declared interface:
+
+```python
+jec = aks.correction("jet_jerc.json.gz", "Summer24_V1_MC_L1L2L3Res_AK4PFPuppi", compound=True)
+df.Jet["sf"] = jec(df.Jet.area, df.Jet.eta, df.Jet.pt_raw, df.Rho_fixedGridRhoFastjetAll, df.Jet.phi)
+w = aks.correction("puWeights.json.gz", "Collisions24_BCDEFGHI_goldenJSON")(df.Pileup_nTrueInt, "nominal")
+
+cb_invcdf = aks.elementwise(my_extension.cb_invcdf)            # fn(*flat numpy arrays) -> flat array (or dict)
+df["u"] = cb_invcdf(df.mean, df.sigma, df.alpha, df.n, df.rnd)
+
+rel2 = hep.libm.pow(df.mu1_ptErr / df.mu1_pt, 2.0)              # the C math library, as C++ calls it
+score = aks.onnx("model.onnx", [df.mll, df.njet, df.mjj])       # stacked float32 inputs
+```
+
+* `aks.correction(path, key, compound=False)`: a correctionlib correction, called with its inputs in order (columns,
+  numbers, strings such as the systematic). Jagged inputs are evaluated per object, per-row ones repeated per object;
+  the values are converted to the declared input types (real -> float64, int -> int64), as the C++ `evaluate` does,
+  so the outputs are the same bits as a C++ / RDataFrame call. `.inputs` lists them; the same correction on the same
+  columns is one node. Needs correctionlib.
+* `aks.elementwise(fn)`: an element-wise kernel (C++, C, numpy) of flat arrays, `out[i]` from the inputs' element `i`
+  only. The contract cannot break row-locality, so the node is recomputed on the changed rows like any other.
+* `hep.libm.cos / sin / sinh / cosh / exp / log / atan2 / hypot / pow`: the C math library element-wise in float64.
+  numpy's versions can differ in the last bit (`np.power(x, 2.0)` is `x * x`; its SIMD sin / cos / exp / log with
+  AVX-512): a port of C++ code uses these.
+* `aks.onnx(path, inputs, output=0, transform=None)`: an ONNX model on stacked float32 inputs, treated as expensive
+  (its inputs are compared with nominal first; only the rows that really changed are scored again).
+
+These are the *opaque calls* of a plan: `aks.explain` lists them, and `aks.last_stats["opaque"]` has their rows and
+seconds, nominal and under the variations.
 
 **Checks**: `aks.checked(value, condition, message)` is `value`, with `ValueError(message)` if `condition` fails on
 a row. `aks.checkpoint(e)` asks the engine to compare `e` with nominal under variations: what reads `e` is recomputed
 only on the rows where `e` changed (as before an expensive node).
+
+## Explaining a plan
+
+```python
+print(aks.explain(h1, h2))                   # or h.explain(): what compute(h1, h2) would run, as text
+print(aks.explain(h1, h2, verbose=True))     # + every node in evaluation order
+print(aks.explain(h1, h2, analyze=True))     # runs it: timings, and each opaque call's rows and seconds
+```
+
+The plan lists the input, the branches read in bulk, the graph (nodes by kind, the element-wise ones fused into block
+programs), the selections, the results, every pass of variations (what each replaces, how many nodes it affects,
+where it is compared with nominal, which opaque calls it reaches) and the opaque calls, grouped by function, with the
+reason a user function did not trace. `analyze=True` adds what each opaque call cost: a call recomputed on several
+times its nominal rows under the variations is the first thing to rewrite with lazy columns.
+
+## Escape hatch: `aks.apply`
+
+`aks.apply(fn, *columns, when=None, **kwargs)` and `df.apply(fn, columns, outputs=, prefix=, when=, **kwargs)` call
+arbitrary user code (a function of arrays, or of a chunk dict for `df.apply`): akstream first calls it on the lazy
+columns, and when that works the result is the graph of lazy operations it built (apply then adds nothing, and an
+`aks.ApplyWarning` says so). Otherwise the call is opaque: the function must be row-local (row i of the output from
+row i of the inputs), a promise akstream can only check with `compute(validate=...)`; it is not fused, and under a
+variation it is called again on every row whose inputs changed. Keep it for code you cannot rewrite yet (an existing
+analysis package run unchanged); `aks.explain(..., analyze=True)` shows what it costs.
+
+```python
+df = df.apply(build_jets, ["Jet_pt", "Jet_eta"], wp=0.3)          # fn(chunk dict, **kw) -> dict: new columns
+df["ht"] = aks.apply(ht_of, df.Jet.pt, when=[df.Jet.pt[df.Jet.pt > 30]])
+```
+
+`when=[columns]`: only the rows where those columns change trigger a recomputation (e.g. the selected jets, for a
+function that reads all the jets but uses only the selected ones); a promise about fn, checked by
+`compute(validate=...)`.
 
 ## 4-vectors (`akstream.vector`)
 

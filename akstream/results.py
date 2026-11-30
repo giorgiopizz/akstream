@@ -5,8 +5,7 @@ that worker processes fill their own states and the parent merges them.
 
 Histograms (and sums / counts, histograms without axes) are filled with numpy bincount on a flat bin index. Varied
 histograms are corrected per chunk: correction += fill(varied values of changed rows) - fill(nominal values of the
-same rows), and varied = nominal + correction at the end; a bin with no entry in the variation is set to exactly 0. In
-exact mode a varied histogram is instead filled with every row of its selection ("direct"), as a full recomputation.
+same rows), and varied = nominal + correction at the end; a bin with no entry in the variation is set to exactly 0.
 """
 import functools
 
@@ -249,6 +248,11 @@ class Result:
     def finalize(self, state):
         raise NotImplementedError
 
+    def explain(self, **kwargs):
+        """the plan of computing this result, as text (aks.explain)."""
+        from .explain import explain
+        return explain(self, **kwargs)
+
     # --- lazy value (computes every booked result of the dataset in one pass, as RDataFrame)
     @property
     def value(self):
@@ -434,8 +438,8 @@ class Hist(Result):
         return self.columns + ([self.weight] if self.weight is not None else [])
 
     def init_state(self):
-        # corr: variation -> correction to nominal; direct: variation -> varied histogram (exact mode)
-        return {"nominal": Acc(self.size), "chunk": Acc(self.size), "corr": {}, "direct": {}}
+        # corr: variation -> correction to nominal
+        return {"nominal": Acc(self.size), "chunk": Acc(self.size), "corr": {}}
 
     def _acc(self, columns, weight, n):
         acc = Acc(self.size)
@@ -456,12 +460,11 @@ class Hist(Result):
 
     def merge(self, a, b):
         a["nominal"].add(b["nominal"])
-        for kind in ("corr", "direct"):
-            for v, c in b[kind].items():
-                if v in a[kind]:
-                    a[kind][v].add(c)
-                else:
-                    a[kind][v] = c
+        for v, c in b["corr"].items():
+            if v in a["corr"]:
+                a["corr"][v].add(c)
+            else:
+                a["corr"][v] = c
         return a
 
     def _finish(self, acc):
@@ -505,9 +508,6 @@ class Hist(Result):
             return nominal
         out = {"nominal": nominal}
         for v in self.variation_names:
-            if v in state["direct"]:
-                out[v] = self._finish(state["direct"][v])
-                continue
             acc = Acc(self.size)
             acc.add(state["nominal"])
             if v in state["corr"]:

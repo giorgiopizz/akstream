@@ -46,11 +46,9 @@ def test_traced_equals_opaque():
     out_o, h_o = book(leading_pair, False)
     assert out_o.node.fn is leading_pair  # opaque: one call of the user function
     assert out_t.node.fn is not leading_pair  # traced: a graph
-    (rt,), (ro,) = aks.compute(h_t, exact=True), aks.compute(h_o, exact=True)
-    assert set(rt) == set(ro) == {"nominal", "jes:up", "jes:down"}
-    for k in rt:
-        assert np.array_equal(rt[k].values(), ro[k].values()) and np.array_equal(rt[k].variances(), ro[k].variances())
     (rt,), (ro,) = aks.compute(h_t), aks.compute(h_o)  # sparse variations: the same up to the order of the corrections
+    assert set(rt) == set(ro) == {"nominal", "jes:up", "jes:down"}
+    assert np.array_equal(rt["nominal"].values(), ro["nominal"].values())
     for k in rt:
         np.testing.assert_allclose(rt[k].values(), ro[k].values(), rtol=1e-12)
 

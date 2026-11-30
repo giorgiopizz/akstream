@@ -4,10 +4,10 @@ Plan (once per compute):
   - the nodes every result needs, and the branches to read in bulk (fields of materialised records are read lazily);
   - the variations each varied result needs, and for each variation the nodes downstream of the varied ones.
 Per chunk: read, fill nominal, then each variation (fused.py): the rows where its inputs change, the affected nodes
-recomputed on those rows only, its results corrected there (exact mode: refilled with every row).
+recomputed on those rows only, its results corrected there.
 
 compute(..., validate=k) also evaluates every variation by brute force (all affected nodes recomputed on all rows)
-on the first k chunks and checks that the engine gives the same histograms (exact mode: bit for bit).
+on the first k chunks and checks that the engine gives the same histograms.
 """
 import time
 from collections import defaultdict
@@ -116,6 +116,7 @@ class Plan:
             else:
                 self.batches.append([v])
         self.prefetch = sorted(_bulk_sources(nominal + alt_nodes))
+        self.every_node = {n.id: n for n in walk(nominal + alt_nodes)}  # the nominal graph and the alternatives
         # the nominal pass frees an intermediate after its last consumer, unless a variation reads its nominal value
         # (a value freed by mistake is only recomputed when asked for)
         consumers = defaultdict(int)
@@ -274,7 +275,7 @@ def _process_chunk(plan, chunk, states, opts, stats, validated, t0):
     """nominal and variations of one chunk that was read."""
     start, stop = chunk.start, chunk.stop
     t1 = time.perf_counter()
-    ctx = ChunkContext(chunk, consumers=plan.consumers)
+    ctx = ChunkContext(chunk, consumers=plan.consumers, stats=stats)
     for r in plan.results:
         r.fill(states[id(r)], ctx)
         ctx.release(r.nodes())
@@ -302,8 +303,8 @@ def _process_chunk(plan, chunk, states, opts, stats, validated, t0):
 
 
 def _run_batch(plan, ctx, batch, states, opts, stats):
-    """the variations of a batch (they replace the same branches): stacked passes, or one by one in exact mode."""
-    if not opts["exact"] and len(batch) > 1:
+    """the variations of a batch (they replace the same branches): stacked passes, or one by one."""
+    if len(batch) > 1:
         fused.run_batch(plan, ctx, batch, states, opts, stats)
         return
     for v in batch:
@@ -312,7 +313,7 @@ def _run_batch(plan, ctx, batch, states, opts, stats):
 
 def _validate_batch(plan, chunk, ctx, batch, opts):
     """brute force: every node recomputed with each variation's substitutions; each varied histogram filled from it
-    must equal nominal chunk + this chunk's correction (batched or not), or in exact mode the exact fill, bit for bit."""
+    must equal nominal chunk + this chunk's correction (batched or not)."""
     hists = list({id(r): r for v in batch for r in plan.varied_results[v] if hasattr(r, "_acc")}.values())
     states = {}
     for r in hists:
@@ -329,15 +330,6 @@ def _check_variation(plan, chunk, ctx, v, opts, hists, states):
     for r in hists:
         expected = r._fill_with(lambda node: brute.value_at(node, r.space), brute.size(r.space))
         state = states[id(r)]
-        if opts["exact"]:  # the exact fill is the brute-force fill, bit for bit
-            got = state["direct"][v]
-            if not all(np.array_equal(getattr(got, k), getattr(expected, k)) for k in ("sumw", "sumw2", "count")):
-                bad = np.flatnonzero((got.sumw != expected.sumw) | (got.sumw2 != expected.sumw2) |
-                                     (got.count != expected.count))
-                raise AssertionError(f"variation {v} (exact mode) differs from brute force in {type(r).__name__} "
-                                     f"{getattr(r, 'name', '')} bins {bad[:10].tolist()}: got {got.sumw[bad[:5]].tolist()} "
-                                     f"expected {expected.sumw[bad[:5]].tolist()}")
-            continue
         got = state["chunk"].sumw + (state["corr"][v].sumw if v in state["corr"] else 0)
         got_count = state["chunk"].count + (state["corr"][v].count if v in state["corr"] else 0)
         scale = max(1.0, float(np.abs(expected.sumw).max()) if len(expected.sumw) else 1.0)
@@ -528,15 +520,12 @@ def _resolve_scalars(results, opts):
     return results + extra
 
 
-def compute(*results, workers=1, validate=0, exact=False, max_entries=None, tasks_per_worker=4, batch_rows=None,
+def compute(*results, workers=1, validate=0, max_entries=None, tasks_per_worker=4, batch_rows=None,
             read_ahead="auto", fuse=None):
     """run one pass for every result and return their values (also stored in result.value).
 
     workers         processes (spawned; the graph is sent with cloudpickle); chunks are split in contiguous tasks
-    validate        brute-force check of every variation on the first `validate` chunks (exact mode: bit for bit)
-    exact           varied histograms filled with every row of their selection (the nominal values where the variation
-                    changes nothing): bitwise equal to a full recomputation; otherwise nominal + a correction on the
-                    rows that change (equal up to the float summation order)
+    validate        brute-force check of every variation on the first `validate` chunks
     max_entries     stop after this many entries (head / quick tests)
     read_ahead      chunks read in a background thread ahead of the one being processed: "auto" (one, when the process
                     may use at least two cores), an int, or 0 (sequential)
@@ -553,7 +542,7 @@ def compute(*results, workers=1, validate=0, exact=False, max_entries=None, task
     for r in results:
         flat.extend(r if isinstance(r, (list, tuple)) else [r])
     requested = list(flat)
-    flat = _resolve_scalars(flat, dict(workers=workers, validate=validate, exact=exact, max_entries=max_entries,
+    flat = _resolve_scalars(flat, dict(workers=workers, validate=validate, max_entries=max_entries,
                                        tasks_per_worker=tasks_per_worker, batch_rows=batch_rows,
                                        read_ahead=read_ahead))
     if not flat:  # everything computed by the passes of the sums
@@ -569,7 +558,7 @@ def compute(*results, workers=1, validate=0, exact=False, max_entries=None, task
         if restore is not None:
             plan = Plan(flat)  # the plan of the rewritten graph
     try:
-        out = _run_plan(plan, requested, workers, validate, exact, max_entries, tasks_per_worker, batch_rows,
+        out = _run_plan(plan, requested, workers, validate, max_entries, tasks_per_worker, batch_rows,
                         read_ahead)
         if restore is not None:
             last_stats.update({f"fuse_{k}": v for k, v in _fuse.last_rewrite.items()})
@@ -579,7 +568,7 @@ def compute(*results, workers=1, validate=0, exact=False, max_entries=None, task
             restore()
 
 
-def _run_plan(plan, requested, workers, validate, exact, max_entries, tasks_per_worker, batch_rows, read_ahead):
+def _run_plan(plan, requested, workers, validate, max_entries, tasks_per_worker, batch_rows, read_ahead):
     chunks = plan.dataset.chunks()
     if max_entries is not None:
         kept, total = [], 0
@@ -590,7 +579,7 @@ def _run_plan(plan, requested, workers, validate, exact, max_entries, tasks_per_
             kept.append((path, s, e))
             total += e - s
         chunks = kept
-    opts = dict(validate=validate, exact=exact, batch_rows=batch_rows, read_ahead=read_ahead)
+    opts = dict(validate=validate, batch_rows=batch_rows, read_ahead=read_ahead)
     t0 = time.perf_counter()
     if workers <= 1 or len(chunks) <= 1:
         states, stats = _run_chunks(plan, chunks, opts)
@@ -635,6 +624,13 @@ def _run_plan(plan, requested, workers, validate, exact, max_entries, tasks_per_
                       f" (records in aks.last_failed)", RuntimeWarning, stacklevel=2)
     last_failed[:] = failed
     stats["failed_chunks"] = len(failed)
+    # the opaque calls (aks.apply that did not trace, onnx, correctionlib): rows and seconds per node and phase
+    opaque = {}
+    for k in [k for k in stats if k.startswith("opaque.")]:
+        _, i, field = k.split(".", 2)
+        node = plan.every_node[int(i)]
+        opaque.setdefault(node.id, {"name": node.name, "kind": node.opaque})[field] = stats.pop(k)
+    stats["opaque"] = opaque
     last_stats.clear()
     last_stats.update(stats)
     deferred = {id(res) for r in plan.results for res, _ in getattr(r, "_deferred", ())}

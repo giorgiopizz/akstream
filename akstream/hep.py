@@ -224,7 +224,15 @@ def between(x, lo, hi):
 # ---------------------------------------------------------------- selection and sorting
 def select_sort(keep, key, *fields, descending=True):
     """the objects with keep True, ordered by key (stable; descending by default), and the same selection / order of
-    every field. Returns (key, *fields) as jagged arrays."""
+    every field. Returns (key, *fields) as jagged arrays (lazy columns for frame columns)."""
+    if _is_lazy((keep, key) + fields, {}):
+        from .expr import call
+        names = [f"f{i}" for i in range(len(fields) + 1)]
+
+        def _select_sort(keep, key, *fields, descending):
+            return dict(zip(names, select_sort(keep, key, *fields, descending=descending)))
+        record = call(_select_sort, keep, key, *fields, descending=descending, _name="select_sort")
+        return tuple(record[k] for k in names)
     offsets, k = flat(key)
     _, m = flat(keep)
     flats = [flat(f)[1] for f in fields]
@@ -396,6 +404,31 @@ def met_shift(met_pt, met_phi, pt_new, pt_old, phi, mask=None):
     y = mpt * _hep.sin(mphi) - dy
     return _hep.hypot(x, y), _hep.atan2(y, x)
 
+
+
+# ---------------------------------------------------------------- the C math library, element-wise
+def _libm(name):
+    f = getattr(_hep, name)
+
+    def fn(*args):
+        return f(*np.broadcast_arrays(*[np.asarray(a, np.float64) for a in args]))
+    fn.__name__ = f"libm.{name}"
+    return fn
+
+
+class _Libm:
+    """the C math library element-wise, as C++ code calls it (std::pow, std::cos, ...), in float64, on numbers, arrays,
+    jagged arrays and lazy columns: hep.libm.pow(x, 2.0). numpy's versions can differ from it in the last bit
+    (np.power(x, 2.0) is x * x; numpy's SIMD sin / cos / exp / log with AVX-512), so a port of C++ code reproduces it
+    bit for bit with these."""
+
+    def __init__(self):
+        from .external import Elementwise
+        for name in ("cos", "sin", "sinh", "cosh", "exp", "log", "atan2", "hypot", "pow"):
+            setattr(self, name, Elementwise(_libm(name), f"libm.{name}", opaque=None))
+
+
+libm = _Libm()
 
 class LumiMask:
     """certified luminosity sections from a golden JSON ({"run": [[first, last], ...]}, a path or a dict):

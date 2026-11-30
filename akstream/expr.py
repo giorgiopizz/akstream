@@ -8,6 +8,7 @@ import operator
 import awkward as ak
 import numpy as np
 
+from . import eager_mode as _eager
 from .graph import Call, Node, Scalar, Source, Take, Zip, key
 
 # numpy functions that are row-local (row i of the output only depends on row i of the inputs)
@@ -179,6 +180,8 @@ class Expr:
     def __init__(self, node):
         assert isinstance(node, Node)
         self.node = node
+        if _eager.ON:
+            _eager.define(node)
 
     # ------------------------------------------------------------ introspection
     @property
@@ -186,13 +189,15 @@ class Expr:
         return self.node.space
 
     def __repr__(self):
+        if _eager.ON and not self.node.unaligned:
+            return _eager.show(self, f"Expr({self.node!r})")
         return f"Expr({self.node!r})"
 
     def __bool__(self):
         raise TypeError("a lazy column has no truth value: use & | ~ instead of and / or / not, or aks.where")
 
     def __len__(self):
-        raise TypeError("a lazy column has no length before it is computed")
+        raise TypeError("a lazy column has no length before it is computed (aks.value(x): its values on one chunk)")
 
     def __iter__(self):
         raise TypeError("a lazy column cannot be iterated")
@@ -283,7 +288,7 @@ class Expr:
     def __array_function__(self, func, types, args, kwargs):
         if func not in _NUMPY_LOCAL:
             raise TypeError(f"np.{func.__name__} on a lazy column: only row-local numpy functions are supported "
-                            f"(use aks.apply for anything else)")
+                            f"(aks.elementwise for an element-wise kernel, akstream.hep.libm for the C math library)")
         if func in (np.stack, np.column_stack) and kwargs.get("axis", 0 if func is np.stack else 1) == 0:
             raise TypeError("np.stack(..., axis=0) mixes rows: use axis=1")
         return call(func, *args, _name=func.__name__, **kwargs)
@@ -400,7 +405,8 @@ class Collection:
         return Collection(self._space, self.fields, field_fn, counts_fn if jagged else None, self._name)
 
     def __repr__(self):
-        return f"Collection({self._name or ''}: {', '.join(self.fields)})"
+        label = f"Collection({self._name or ''}: {', '.join(self.fields)})"
+        return _eager.show(self, label) if _eager.ON else label
 
     def __len__(self):
         raise TypeError("a lazy collection has no length before it is computed")

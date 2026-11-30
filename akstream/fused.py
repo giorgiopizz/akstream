@@ -19,7 +19,7 @@ correction is its fill minus the nominal chunk fill. Phase 1 would evaluate the 
 then costs more than the fill it saves (jets: -30 to -40 % variation time with 20 % to 60 % of the rows changed).
 
 Every expression is row-local, so the rows outside R keep their nominal values exactly: the result equals a full
-recomputation (up to the float summation order of the histogram corrections).
+recomputation up to the float summation order of the histogram corrections (~1e-15 relative).
 """
 import operator
 import os
@@ -146,8 +146,10 @@ def _aligned_inputs(node):
 class SubContext(ChunkContext):
     """the values of one variation on a subset of the chunk's rows (rows: sorted root ids, None = every row)."""
 
+    phase = "variation"
+
     def __init__(self, base, rows, subst, affected, space_affected, seed=None, value_affected=None, parent=None):
-        super().__init__(base.chunk)
+        super().__init__(base.chunk, stats=base.stats)
         self.base, self.rows = base, rows
         self.subst, self.affected, self.space_affected = subst, affected, space_affected
         self.value_affected = value_affected
@@ -469,8 +471,8 @@ def phase1(plan, ctx, variation, stats, trigger):
     return p1, changed
 
 
-def run_direct(plan, ctx, variation, states, stats, exact=False):
-    """the variation recomputed on every row of the chunk: its fill minus the nominal chunk fill (exact: its fill)."""
+def run_direct(plan, ctx, variation, states, stats):
+    """the variation recomputed on every row of the chunk: its fill minus the nominal chunk fill."""
     info = plan.fused[variation]
     t0 = time.perf_counter()
     sub = SubContext(ctx, None, plan.subst[variation], plan.affected[variation], info.space_affected,
@@ -478,68 +480,26 @@ def run_direct(plan, ctx, variation, states, stats, exact=False):
     stats["fused_rows"] += sub.m
     stats["fused_direct"] += 1
     try:
-        fill_corrections(plan.varied_results[variation], states, ctx, sub, np.arange(ctx.n), variation, exact)
+        fill_corrections(plan.varied_results[variation], states, ctx, sub, np.arange(ctx.n), variation)
     finally:
         sub.free()
     stats["fused_phase2"] += time.perf_counter() - t0
 
 
 def run_variation(plan, ctx, variation, states, opts, stats):
-    """one variation of one chunk. exact (compute(exact=True)): its histograms filled with every row of the varied
-    selections (the nominal values where nothing changed, the recomputed ones elsewhere), in row order: bit for bit the
-    fill of a full recomputation, instead of nominal + correction."""
-    exact = opts.get("exact", False)
+    """one variation of one chunk: the direct pass, or phase 1 then phase 2 on the rows that change."""
     trigger = triggered(plan, ctx, variation, stats)
     if trigger is None:
-        run_direct(plan, ctx, variation, states, stats, exact)
+        run_direct(plan, ctx, variation, states, stats)
         return
     found = phase1(plan, ctx, variation, stats, trigger)
     if found is None:
-        if exact:
-            _exact_unchanged(plan.varied_results[variation], states, variation)
         return
     p1, changed = found
-    _phase2_single(plan, ctx, variation, p1, changed, states, stats, exact)
+    _phase2_single(plan, ctx, variation, p1, changed, states, stats)
 
 
-def _exact_unchanged(results, states, variation):
-    """exact mode, a chunk the variation does not change: its histograms get the chunk's nominal fill."""
-    for h in results:
-        if hasattr(h, "record_variation"):
-            continue
-        st = states[id(h)]
-        st["direct"].setdefault(variation, type(st["chunk"])(h.size)).add(st["chunk"])
-
-
-def _exact_fill(results, states, ctx, sub, changed, variation):
-    """exact mode: each histogram filled with every row of its varied selection, in root-id order: nominal values on
-    the rows outside `changed` (unchanged by the variation), the sub-pass's values on its rows (every row of the
-    selection with a value under the variation that changed)."""
-    for h in results:
-        st = states[id(h)]
-        acc = st["direct"].setdefault(variation, type(st["chunk"])(h.size))
-        space = h.space
-        new_ids = sub.root_ids(space)
-
-        def varied(n, ids=new_ids):
-            return R.take(sub.value(n), sub.positions(n.space, ids))
-
-        if sub.rows is None:  # every row recomputed
-            acc.add(h._fill_with(varied, len(new_ids)))
-            continue
-        nominal_ids = np.arange(ctx.n) if space.is_root else ctx.index(space)
-        keep = np.flatnonzero(~R.member(nominal_ids, changed))
-        merged = np.concatenate([nominal_ids[keep], new_ids])
-        order = np.argsort(merged, kind="stable")
-        from_new = order >= len(keep)
-
-        def full(n):
-            return R.combine(R.take(ctx.value_at(n, space), keep), varied(n), from_new)
-
-        acc.add(h._fill_with(full, len(merged)))
-
-
-def _phase2_single(plan, ctx, variation, p1, changed, states, stats, exact=False):
+def _phase2_single(plan, ctx, variation, p1, changed, states, stats):
     info = plan.fused[variation]
     t1 = time.perf_counter()
     rows2 = None if len(changed) > DENSE_CHANGED * ctx.n else changed
@@ -547,7 +507,7 @@ def _phase2_single(plan, ctx, variation, p1, changed, states, stats, exact=False
                     value_affected=info.value_affected)
     stats["fused_rows"] += p2.m
     try:
-        fill_corrections(plan.varied_results[variation], states, ctx, p2, changed, variation, exact)
+        fill_corrections(plan.varied_results[variation], states, ctx, p2, changed, variation)
     finally:
         p2.free()
         p1.free()
@@ -741,7 +701,7 @@ def _fill_targets(first, targets, values_at, sign):
             acc.count -= count[part]
 
 
-def fill_corrections(results, states, ctx, sub, changed, variation, exact=False):
+def fill_corrections(results, states, ctx, sub, changed, variation):
     """histogram corrections of one variation from its sub-chunk pass. Histograms with the same columns, weight and
     binning on different selections (a variable in several regions) are filled together: their bins are computed once
     on the union of the rows, then one bincount with the region as an offset of the bin index."""
@@ -751,9 +711,6 @@ def fill_corrections(results, states, ctx, sub, changed, variation, exact=False)
                            [R.take(sub.value(n), sub.positions(n.space, ids)) for n in w.columns],
                            replace_all=sub.rows is None)
     results = [r for r in results if not hasattr(r, "record_variation")]
-    if exact:
-        _exact_fill(results, states, ctx, sub, changed, variation)
-        return
     groups = {}
     for h in results:
         if getattr(h, "axes", None) and all(n is not None for n in h.nodes()):

@@ -14,13 +14,19 @@ Every awkward function is available lazily as aks.<name> (aks.sum, aks.num, aks.
 that act on each field (pad_none, fill_none, firsts, ...) also take a collection and return one. akstream.hep kernels
 take lazy columns too (hep.max_mass_pair(df.Jet), hep.pick(df.Jet.pt, idx, 0)).
 """
+import builtins
 import os as _os
+import warnings as _warnings
 from importlib import metadata as _metadata
 
 import awkward as _ak
 import numpy as _np
 
+from .eager_mode import eager, value
+from . import eager_mode as _eager
 from .engine import compute, last_failed, last_stats, varied
+from .explain import explain
+from .external import Correction, Elementwise, correction, elementwise
 from .expr import Collection, Expr, call, zip_record
 from .frame import Frame
 from .io import ArraysDataset, Dataset, Friend, ParquetDataset, ReplicaMismatch, SamplesDataset
@@ -34,7 +40,7 @@ except _metadata.PackageNotFoundError:  # a source tree that is not installed (p
     __version__ = "unknown"
 
 __all__ = ["read_root", "read_samples", "read_parquet", "from_arrays", "to_hist", "compute", "varied", "apply", "onnx", "checkpoint", "checked", "Frame", "Expr", "Collection",
-           "Friend", "ReplicaMismatch", "IntCategory", "Regular", "Variable", "last_stats", "last_failed", "zip", "p4", "collins_soper", "delta_r"]
+           "Friend", "ReplicaMismatch", "IntCategory", "Regular", "Variable", "last_stats", "last_failed", "zip", "p4", "collins_soper", "delta_r", "eager", "value"]
 
 
 def read_root(files, tree="Events", step=200_000, entry_start=0, entry_stop=None, threads=0, friends=None,
@@ -133,12 +139,20 @@ def apply(fn, *args, name=None, when=None, trace=None, **kwargs):
     fused, and a variation recomputes it node by node. Anything else (a Python branch on values, a numpy function that
     is not row-local, a result that is not a column) falls back to the opaque call of fn. The columns are the same
     either way (the same awkward / numpy operations on the same inputs); histograms under a sparse variation can
-    differ in the last bits (another set of rows is corrected; with compute(exact=True) they are identical)."""
-    if (TRACE if trace is None else trace) and when is None:
-        traced = _trace(fn, args, kwargs)
+    differ in the last bits (another set of rows is corrected)."""
+    label = name or getattr(fn, "__name__", "apply")
+    why = "trace=False" if not (TRACE if trace is None else trace) else "when=... (never traced)" if when is not None \
+        else None
+    if why is None:
+        traced, why = _trace(fn, args, kwargs)
         if traced is not None:
+            _warnings.warn(f"aks.apply({label}): it traced into lazy operations, so apply adds nothing: call {label} "
+                           f"on the lazy columns directly (or define the columns in a plain function of the frame)",
+                           ApplyWarning, stacklevel=3 if getattr(fn, "_akstream_chunk", False) else 2)
             return traced
-    out = call(fn, *args, _name=name or getattr(fn, "__name__", "apply"), _expensive=True, **kwargs)
+    out = call(fn, *args, _name=label, _expensive=True, **kwargs)
+    out.node.opaque = getattr(fn, "_akstream_opaque", "apply")
+    out.node.trace_error = why
     if when is not None:
         triggers = [w.node for w in when]
         if any(t.space is not out.node.space for t in triggers):
@@ -150,17 +164,24 @@ def apply(fn, *args, name=None, when=None, trace=None, **kwargs):
 TRACE = _os.environ.get("AKSTREAM_TRACE", "1") != "0"  # on by default; AKSTREAM_TRACE=0: opaque calls
 
 
+class ApplyWarning(UserWarning):
+    """an aks.apply that was not needed (the function traced into lazy operations)."""
+
+
 def _trace(fn, args, kwargs):
-    """fn(*args, **kwargs) on the lazy columns: its result when that is a column (or a dict of columns), else None."""
+    """fn(*args, **kwargs) on the lazy columns: (its result, None) when that is a column (or a dict of columns), else
+    (None, why it is not)."""
     try:
-        out = fn(*args, **kwargs)
-    except Exception:  # an operation lazy columns do not support: the opaque call
-        return None
+        with _eager.suspended():  # the graph of fn must not depend on eager mode (evaluated once it is known)
+            out = fn(*args, **kwargs)
+    except Exception as err:  # an operation lazy columns do not support: the opaque call
+        text = str(err).strip().splitlines()[0] if str(err).strip() else ""
+        return None, f"{type(err).__name__}: {text[:160]}" if text else type(err).__name__
     if isinstance(out, (Expr, Collection)):
-        return out
+        return out, None
     if isinstance(out, dict) and out and all(isinstance(v, (Expr, Collection)) for v in out.values()):
-        return call(_columns, _name=getattr(fn, "__name__", "apply"), **out)
-    return None
+        return call(_columns, _name=getattr(fn, "__name__", "apply"), **out), None
+    return None, f"returned {type(out).__name__}, not lazy columns"
 
 
 def _columns(**columns):
@@ -244,11 +265,14 @@ def checkpoint(expr):
 
 
 class OnnxModel:
-    """an onnxruntime model applied to stacked float32 inputs; the session is created lazily in each process."""
+    """an onnxruntime model applied to stacked float32 inputs; the session is created lazily in each process.
+    output: an index or a name, or a list of them (then a dict name -> array). free_batch: a model exported with a fixed
+    batch size gets a free batch dimension (in memory) so that every row is scored in one call."""
+    _akstream_opaque = "onnx"
 
-    def __init__(self, path, input_name=None, output=0, threads=1, transform=None):
+    def __init__(self, path, input_name=None, output=0, threads=1, transform=None, free_batch=False):
         self.path, self.input_name, self.output, self.threads = path, input_name, output, threads
-        self.transform = transform
+        self.transform, self.free_batch = transform, free_batch
         self._session = None
         self._pid = None
         self.__name__ = f"onnx:{path}"
@@ -265,7 +289,16 @@ class OnnxModel:
             opts.intra_op_num_threads = self.threads
             opts.inter_op_num_threads = 1
             opts.log_severity_level = 3
-            self._session = ort.InferenceSession(self.path, opts)
+            model = self.path
+            if self.free_batch:
+                import onnx
+                proto = onnx.load(self.path)
+                for tensor in list(proto.graph.input) + list(proto.graph.output):
+                    dim = tensor.type.tensor_type.shape.dim[0]
+                    dim.ClearField("dim_value")
+                    dim.dim_param = "n"
+                model = proto.SerializeToString()
+            self._session = ort.InferenceSession(model, opts)
         return self._session
 
     def __call__(self, *columns):
@@ -275,15 +308,27 @@ class OnnxModel:
             x = self.transform(x)
         s = self.session()
         name = self.input_name or s.get_inputs()[0].name
-        outputs = s.run(None, {name: x})
-        out = outputs[self.output] if isinstance(self.output, int) else \
-            outputs[[o.name for o in s.get_outputs()].index(self.output)]
-        return out.reshape(len(x), -1)[:, 0] if out.ndim > 1 and out.shape[1] == 1 else out
+        names = [o.name for o in s.get_outputs()]
+        wanted = list(self.output) if isinstance(self.output, (list, tuple)) else [self.output]
+        keys = [names[w] if isinstance(w, int) else w for w in wanted]
+        if len(x):
+            outputs = {k: v for k, v in builtins.zip(names, s.run(None, {name: x}))}  # (aks.zip shadows zip here)
+        else:  # no row: onnxruntime may refuse an empty batch
+            outputs = {k: np.zeros((0, 1), np.float32) for k in keys}
+
+        def column(out):
+            if not len(x):  # reshape(0, -1) is ambiguous
+                return np.zeros(0, out.dtype)
+            return out.reshape(len(x), -1)[:, 0] if out.ndim > 1 and out.shape[1] == 1 else out
+        if isinstance(self.output, (list, tuple)):
+            return {k: column(outputs[k]) for k in keys}
+        return column(outputs[keys[0]])
 
 
-def onnx(path, inputs, input_name=None, output=0, threads=1, transform=None):
-    """score an ONNX model on the listed input columns (stacked as float32 in order)."""
-    model = OnnxModel(path, input_name, output, threads, transform)
+def onnx(path, inputs, input_name=None, output=0, threads=1, transform=None, free_batch=False):
+    """score an ONNX model on the listed input columns (stacked as float32 in order). output: an index or name, or a
+    list of them (a dict column: e["name"]); free_batch: make a fixed batch dimension free (models exported with 1)."""
+    model = OnnxModel(path, input_name, output, threads, transform, free_batch)
     return apply(model, *inputs, name=f"onnx:{path.rsplit('/', 1)[-1]}", trace=False)
 
 
