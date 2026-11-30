@@ -67,3 +67,16 @@ def test_needless_apply_warns(events_file, raw):
         df["ht3"] = aks.apply(_ht_lazy, df.Jet.pt, trace=False)
     got = aks.compute(df.hist("ht", bins=10, range=(0, 500)), df.hist("ht2", bins=10, range=(0, 500)))
     np.testing.assert_array_equal(got[0].values(), got[1].values())
+
+
+def test_cutflow_in_compute_and_explain(events_file):
+    """a cutflow given to compute() is filled in the same pass as the other results (and explained with them)."""
+    df = aks.read_root(events_file, step=3000)
+    sel = df.filter(df.mll > 90, name="mll").filter("mu1_pt > 30", name="pt")
+    h = sel.hist("mll", bins=10, range=(70, 150))
+    rep = sel.report()
+    out = aks.compute(h, rep)
+    assert [row[:2] for row in out[1]] == [row[:2] for row in rep.value]  # (efficiency of the first row: nan)
+    assert [row[0] for row in out[1]] == ["all entries", "mll", "pt"]
+    assert out[1][0][1] == 20_000 and out[1][-1][1] == h.value.sum().value
+    assert "mll" in aks.explain(h, sel.report())

@@ -520,6 +520,15 @@ def _resolve_scalars(results, opts):
     return results + extra
 
 
+def flatten_results(results):
+    """the results to run for `results`: a cutflow (df.report()) is the sums of its steps."""
+    from .results import Report
+    out = []
+    for r in results:
+        out.extend([s for _, s in r.steps] if isinstance(r, Report) else [r])
+    return out
+
+
 def compute(*results, workers=1, validate=0, max_entries=None, tasks_per_worker=4, batch_rows=None,
             read_ahead="auto", fuse=None):
     """run one pass for every result and return their values (also stored in result.value).
@@ -538,15 +547,15 @@ def compute(*results, workers=1, validate=0, max_entries=None, tasks_per_worker=
     fuse            element-wise groups of nodes evaluated as one block program (fuse.py); default: on, unless
                     AKSTREAM_FUSE=0
     """
-    flat = []
-    for r in results:
-        flat.extend(r if isinstance(r, (list, tuple)) else [r])
+    from .results import Report
+    given = [x for r in results for x in (r if isinstance(r, (list, tuple)) else [r])]
+    flat = flatten_results(given)
     requested = list(flat)
     flat = _resolve_scalars(flat, dict(workers=workers, validate=validate, max_entries=max_entries,
                                        tasks_per_worker=tasks_per_worker, batch_rows=batch_rows,
                                        read_ahead=read_ahead))
     if not flat:  # everything computed by the passes of the sums
-        return [r._value for r in requested]
+        return [r.value if isinstance(r, Report) else r._value for r in given]
     plan = Plan(flat)
     if fuse is None:
         import os
@@ -558,11 +567,10 @@ def compute(*results, workers=1, validate=0, max_entries=None, tasks_per_worker=
         if restore is not None:
             plan = Plan(flat)  # the plan of the rewritten graph
     try:
-        out = _run_plan(plan, requested, workers, validate, max_entries, tasks_per_worker, batch_rows,
-                        read_ahead)
+        _run_plan(plan, requested, workers, validate, max_entries, tasks_per_worker, batch_rows, read_ahead)
         if restore is not None:
             last_stats.update({f"fuse_{k}": v for k, v in _fuse.last_rewrite.items()})
-        return out
+        return [r.value if isinstance(r, Report) else r._value for r in given]
     finally:
         if restore is not None:
             restore()

@@ -38,10 +38,10 @@ class EagerContext(ChunkContext):
     """the values of the eager chunk of one dataset; variations evaluated by brute force on demand (contexts of their
     own, sharing the chunk's branches)."""
 
-    def __init__(self, dataset, chunk=None, where=None, subst=None):
+    def __init__(self, dataset, chunk=None, where=None, subst=None, nominal=None):
         if chunk is None:
             chunk, where = _read_chunk(dataset)
-        super().__init__(chunk, subst=subst)
+        super().__init__(chunk, subst=subst, nominal=nominal)
         self.dataset, self.where = dataset, where
         self._varied = {}
 
@@ -64,7 +64,7 @@ class EagerContext(ChunkContext):
         key = (variation, frozenset(subst))
         ctx = self._varied.get(key)
         if ctx is None:
-            ctx = self._varied[key] = EagerContext(self.dataset, self.chunk, self.where, subst)
+            ctx = self._varied[key] = EagerContext(self.dataset, self.chunk, self.where, subst, nominal=self)
         return ctx.value(node)
 
 

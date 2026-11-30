@@ -407,13 +407,23 @@ def met_shift(met_pt, met_phi, pt_new, pt_old, phi, mask=None):
 
 
 # ---------------------------------------------------------------- the C math library, element-wise
-def _libm(name):
-    f = getattr(_hep, name)
+class _LibmFunction:
+    """one C math library function, element-wise in float64; pickled by its name (a worker process looks it up in
+    its own akstream._core: nanobind functions cannot be pickled)."""
 
-    def fn(*args):
-        return f(*np.broadcast_arrays(*[np.asarray(a, np.float64) for a in args]))
-    fn.__name__ = f"libm.{name}"
-    return fn
+    def __init__(self, name):
+        self.name = name
+        self.__name__ = f"libm.{name}"
+
+    def __call__(self, *args):
+        return getattr(_hep, self.name)(*np.broadcast_arrays(*[np.asarray(a, np.float64) for a in args]))
+
+    def __reduce__(self):
+        return _LibmFunction, (self.name,)
+
+
+def _libm(name):
+    return _LibmFunction(name)
 
 
 class _Libm:

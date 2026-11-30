@@ -138,11 +138,14 @@ def _deps(node, known):
 
 class ChunkContext:
     """nominal values of one chunk. With `subst` (node id -> node) it evaluates a variation by brute force (every
-    affected node recomputed on every row): the reference the variation engine is validated against."""
+    affected node recomputed on every row): the reference the variation engine is validated against. The alternatives
+    themselves are computed from nominal values, in `nominal` (a context of the same chunk without substitutions, made
+    when first needed), as the variation engine does: an alternative may read the column it replaces
+    (vary("Muon_pt", up="Muon_pt * 1.002"))."""
 
     phase = "nominal"  # a variation pass: "variation" (the opaque-call counters)
 
-    def __init__(self, chunk, subst=None, consumers=None, stats=None):
+    def __init__(self, chunk, subst=None, consumers=None, stats=None, nominal=None):
         self.chunk = chunk
         self.stats = stats  # the run's stats: opaque calls counted there (None: not counted, e.g. brute force)
         self.n = chunk.n
@@ -153,6 +156,8 @@ class ChunkContext:
         self._inverse = {}
         self._rows_of = {}
         self.subst = subst or {}
+        self._alts = {a.id for a in self.subst.values()}
+        self._nominal = nominal
 
     # ------------------------------------------------------------ spaces
     def local_index(self, space):
@@ -235,7 +240,7 @@ class ChunkContext:
                 stack.extend(missing)
                 continue
             stack.pop()
-            values[n.id] = self._compute(n)
+            values[n.id] = self._compute(n) if n.id not in self._alts else self._nominal_context().value(n)
             if self._remaining is not None:
                 self.release(n.inputs())
         return values[node.id]
@@ -245,7 +250,14 @@ class ChunkContext:
         alt = self.subst.get(node.id)
         if alt is not None:
             return [alt]
+        if node.id in self._alts:  # computed in the nominal context
+            return []
         return _deps(node, self._local)
+
+    def _nominal_context(self):
+        if self._nominal is None:
+            self._nominal = ChunkContext(self.chunk)
+        return self._nominal
 
     def release(self, nodes):
         """one consumer of each node is done: free the values nobody else will read."""

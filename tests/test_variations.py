@@ -305,3 +305,20 @@ def test_checkpoint_is_a_recomputation_boundary(events_file, raw):
         ref_ht = ak.to_numpy(ak.sum(pt[pt > 30], axis=1))
         ref = np.histogram(np.tanh(ref_ht / 300.0) * ak.to_numpy(raw.mll), bins=20, range=(0, 200))[0]
         np.testing.assert_array_equal(got[v].values(), ref)
+
+
+def test_alternative_reads_the_column_it_replaces(events_file, raw):
+    """vary("mll", up="mll * 1.01"): the alternative is computed from the nominal mll (as RDataFrame's Vary), also in
+    the brute-force check of validate= and in eager mode's aks.value (they looped forever on the substitution)."""
+    df = aks.read_root(events_file, step=3000)
+    df.vary("mll", up="mll * 1.01", down=df.mll * 0.99, name="scale")
+    h = aks.varied(df[df.mll > 100].hist("mll", bins=20, range=(70, 150)))
+    out = aks.compute(h, validate=2)[0]
+    mll = np.asarray(raw["mll"])
+    for tag, f in (("up", 1.01), ("down", 0.99)):
+        x = mll * f
+        np.testing.assert_array_equal(out[f"scale:{tag}"].values(), np.histogram(x[x > 100], 20, (70, 150))[0])
+    with aks.eager(entries=1000):
+        df = aks.read_root(events_file, step=3000)
+        df.vary("mll", up="mll * 1.01", name="scale")
+        np.testing.assert_allclose(aks.value(df.mll * 2, variation="scale:up"), mll[:1000] * 1.01 * 2)

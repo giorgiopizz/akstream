@@ -394,3 +394,22 @@ def test_rdf_compatible_double_literals(tmp_path):
     df = aks.read_root(path, rdf_compatible=True)
     out = df.define(le="x <= 0.02").collect(["le"]).value
     np.testing.assert_array_equal(np.asarray(out["le"]), x.astype(np.float64) <= 0.02)
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_libm_on_lazy_columns(events_file, raw, workers):
+    """hep.libm on lazy columns (per event and per jet, under a variation) equals the same functions on the arrays,
+    also in worker processes (the functions are pickled by name)."""
+    from akstream import hep
+    df = aks.read_root(events_file, step=3000)
+    df.vary("Jet_pt", up="Jet_pt_jes_up", down="Jet_pt_jes_down", name="jes")
+    df["a"] = hep.libm.pow(df.mu1_pt / df.mu2_pt, 2.0) + hep.libm.cos(df.mll)
+    df["b"] = aks.sum(hep.libm.log(df.Jet.pt) * hep.libm.exp(-abs(df.Jet.eta)), axis=1)
+    ha = df.hist("a", bins=30, range=(0, 30))
+    hb = aks.varied(df.hist("b", bins=30, range=(0, 60)))
+    got_a, got_b = aks.compute(ha, hb, workers=workers)
+    a = hep.libm.pow(np.asarray(raw.mu1_pt) / np.asarray(raw.mu2_pt), 2.0) + hep.libm.cos(np.asarray(raw.mll))
+    np.testing.assert_array_equal(got_a.values(), np.histogram(a, 30, (0, 30))[0])
+    for v, pt in (("nominal", raw.Jet.pt), ("jes:up", raw.Jet.pt_jes_up)):
+        b = ak.to_numpy(ak.sum(hep.libm.log(pt) * hep.libm.exp(-abs(raw.Jet.eta)), axis=1))
+        np.testing.assert_array_equal(got_b[v].values(), np.histogram(b, 30, (0, 60))[0])

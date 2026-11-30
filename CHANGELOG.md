@@ -44,6 +44,11 @@
 - C++ kernels for jagged gathers, `ak.argsort`, per-row sums / any / all / num; the C math library for the
   transcendental functions, so the results are the same bits on every CPU.
 
+### Examples
+
+- `examples/`: eight runnable scripts (quickstart, objects, systematics, samples, eager mode, snapshots, external
+  functions, remote files) on NanoAOD-like files they write themselves; `tests/test_examples.py` runs them.
+
 ### Running and debugging
 
 - `aks.explain(..., analyze=True)`: the plan of a `compute`, its opaque calls and what they cost.
@@ -55,6 +60,12 @@
 
 ### Fixes
 
+- `aks.compute(..., df.report())`: a cutflow is filled in the same pass as the other results (it raised; read through
+  `.value` alone it took a pass of its own).
+- A variation whose alternative reads the column it replaces (`vary("Muon_pt", up="Muon_pt * 1.002")`) no longer
+  loops forever in `compute(validate=...)` and in eager mode's `aks.value`: alternatives are computed from nominal
+  values there too, as in the variation engine.
+- `hep.libm` functions work with `workers > 1` (they could not be pickled).
 - A result whose construction fails is no longer left booked on the dataset.
 - `hep.flat` of a record raises a `TypeError` instead of a `RecursionError`.
 

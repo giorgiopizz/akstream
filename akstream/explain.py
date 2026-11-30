@@ -16,9 +16,7 @@ def explain(*results, analyze=False, verbose=False, **compute_options):
     would count the brute-force checks too)."""
     from . import engine
     from . import fuse as _fuse
-    flat = []
-    for r in results:
-        flat.extend(r if isinstance(r, (list, tuple)) else [r])
+    flat = engine.flatten_results([x for r in results for x in (r if isinstance(r, (list, tuple)) else [r])])
     if not flat:
         raise ValueError("aks.explain: give the results to explain (histograms, sums, to_root, ...)")
     plan = engine.Plan(flat)

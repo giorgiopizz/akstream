@@ -26,11 +26,17 @@ print(h.value)            # {"nominal": Hist, "jes:up": Hist, "jes:down": Hist}
 print(vbf.report())       # cutflow
 ```
 
-Contents: [Reading](#reading) · [Columns](#columns-and-expressions) · [Collections](#collections) ·
-[Selections](#selections) · [Variations](#variations) · [Results](#results) · [Running](#running) ·
-[Debugging: eager mode](#debugging-eager-mode) ·
-[User functions](#user-functions) · [4-vectors](#4-vectors-akstreamvector) · [HEP kernels](#hep-kernels-akstreamhep) ·
-[RDataFrame compatibility](#reproducing-rdataframe-bit-for-bit) · [Rules](#rules) · [Not supported yet](#not-supported-yet)
+Runnable examples of everything below, on files they make themselves: [examples/](../examples/README.md).
+Install: `pip install akstream` (Linux; see the [README](../README.md) for `root://`, LCG views and building from
+source).
+
+Contents: [Reading](#reading) ([several samples](#several-samples)) · [Columns](#columns-and-expressions) ·
+[Collections](#collections) · [Selections](#selections) · [Variations](#variations) · [Results](#results) ·
+[ROOT files](#root-files-akstreamroot) · [Running](#running) · [Debugging: eager mode](#debugging-eager-mode) ·
+[External functions](#external-functions-correctionlib-kernels-onnx) · [Explaining a plan](#explaining-a-plan) ·
+[Escape hatch: `aks.apply`](#escape-hatch-aksapply) · [4-vectors](#4-vectors-akstreamvector) ·
+[HEP kernels](#hep-kernels-akstreamhep) · [RDataFrame compatibility](#reproducing-rdataframe-bit-for-bit) ·
+[Rules](#rules) · [Not supported yet](#not-supported-yet)
 
 ---
 
@@ -146,6 +152,11 @@ histos["mll"].value["DY"]                     # a hist.Hist; with aks.varied: hi
   the path.
 - Memory: per (sample, variation) only what exists. If you ever want one hist with sample / variation axes (dense),
   `aks.to_hist(histos["mll"].value)` builds it from the dictionary.
+- Every sample runs the same graph: a part of the analysis for some samples only (a DY reweighting, signal theory
+  uncertainties, nothing generator-level for data) is computed for all of them (`aks.where(df.is_dy, w_dy, 1.0)`
+  evaluates `w_dy` on data too). When samples differ like that, build one frame per sample instead, with Python `if`s
+  on what the sample is, so that each graph has only its own columns and reads only its own branches, and call
+  `compute` once per sample, as one job per dataset ([examples/04_samples.py](../examples/04_samples.py) shows both).
 
 **Sums inside expressions** (`df.genWeight / df.sum("genWeight")`, `df.count()`; per sample with `read_samples`):
 a sum is known only at the end of a pass, so
@@ -314,6 +325,8 @@ df.vary(["Jet_pt", "Jet_mass"], up=["Jet_pt_jer_up", "Jet_mass_jer_up"],        
   written before `df.vary(("Jet", "pt"), ...)` selects with the nominal pt (as RDataFrame's `Vary` acts on the
   column as defined so far). Varied branches such as `Jet_pt_jes_up` are fields of the collection, so they are
   selected along with it.
+* An alternative is computed from nominal values: `vary("Muon_pt", up="Muon_pt * 1.002")` scales the nominal pt
+  (as RDataFrame's `Vary`), also in `compute(validate=...)`'s full recomputation and in eager mode's `aks.value`.
 * `aks.varied(result)` makes a result's value a dict `{"nominal": ..., "<variation>": ...}` with every variation that
   affects it (or `aks.varied(result, ["jes:up"])`).
 
@@ -330,7 +343,7 @@ Evaluation: per chunk, each variation is recomputed only on the rows where it ch
 | `df.sum(column, weight=)` | a float: the sum of `column` (weighted), or of `weight` alone: `df.sum("weight")` is the sum of weights |
 | `df.count()` | the number of rows (entries passing the selections) |
 | `df.groupby(key).sum(column, weight=)`, `.count()` | `{key value: total}` |
-| `df.report(weight=)` | cutflow `[(filter name, entries, efficiency vs previous, cumulative efficiency)]`; `print(report)` shows a table |
+| `df.report(weight=)` | cutflow `[(filter name, entries, efficiency vs previous, cumulative efficiency)]` (sums of weights with `weight=`); `print(report)` shows a table; filled in the same pass as the results it is given to `compute` with |
 | `df.collect(columns)` | an awkward record array (or `df[["a", "b"]].collect()`) |
 | `df.to_root(path, columns, tree="Events", compression=)` | writes a TTree with `akstream.root` (compression: `"zstd:5"`, `("lz4", 4)`, `505`; default zlib 1); value `{"files": [...], "entries": n}`. Collections are written as `nX` + `X_<field>`; `("Jet", ["pt", "eta"])` writes a collection with only those fields |
 | `df.to_parquet(path, columns, row_group_entries=200_000, compression="auto", counters=True)` | the same rows and columns as `to_root`, written with pyarrow as a flat parquet file: plain columns as they are, a collection as `nX` (int32; `counters=False`: none) + `X_<field>` lists, one row group per `row_group_entries` rows; `aks.varied` as for `to_root` |
@@ -362,8 +375,34 @@ for i, c in enumerate(["mjj", "detajj", "ptll"]):
 
 ## ROOT files (`akstream.root`)
 
-Reading and writing in C++ (a port of rootrs; no ROOT, no uproot). `aks.root.open(url)[tree].arrays(names, start,
-stop)` reads branches (numpy for flat, awkward for jagged); `aks.root.recreate(path, compression=None)` writes a file:
+Reading and writing in C++ (a port of rootrs; no ROOT, no uproot), for files of trees and histograms outside the
+streaming frame (`read_root` uses the same reader).
+
+**Reading**:
+
+```python
+with aks.root.open("nano.root") as f:          # a path, file://, http:// or root:// (timeout= seconds per request)
+    f.keys()                                   # ["Events;1", "dir;1", "dir/h;1", ...] (recursive=False: top level)
+    f.classnames()                             # {"Events;1": "TTree", "dir/h;1": "TH1D", ...}; f.classname("dir/h")
+    t = f["Events"]                            # a Tree ("dir/tree;2": a path and a cycle)
+    t.num_entries, t.keys()
+    t.typenames()                              # {"Muon_pt": "var * float32", "nMuon": "int32", ...}
+    a = t.arrays(["nMuon", "Muon_pt"], entry_start=0, entry_stop=100_000, threads=4)   # {name: numpy / awkward}
+    pt = t.array("Muon_pt")
+    h = f["dir/h"]                             # a histogram: aks.root.Hist
+    h.to_hist()                                # a hist.Hist (Weight storage with fSumw2, labelled axes as StrCategory)
+    values, edges = h.to_numpy()               # as np.histogram (flow=True: with the under- / overflow bins)
+    h.values, h.variances, h.errors, h.entries, h.cls, h.stats   # with the flow bins; ROOT's stored statistics
+```
+
+Readable branches: numbers and bool, fixed-size arrays `x[k]`, jagged `x[n]` (NanoAOD), `std::vector` / `RVec` of
+numbers, `TLeafC` strings; zlib, LZMA, LZ4, ZSTD and uncompressed baskets. Not readable: leaf lists, `Double32_t` /
+`Float16_t`, split classes (`keys()` lists them; `typenames()` says why). Histograms: TH1 / TH2 / TH3 (D, F, I, S, C)
+and THnT.
+
+**Writing**: `aks.root.write(path, {name: array}, tree="Events", compression=None)` writes one tree (records as
+`X_field` branches with an `nX` counter, as uproot); `aks.root.TreeWriter(path, tree)` writes one cluster per
+`extend()`; `aks.root.recreate(path, compression=None)` writes a file of histograms, trees and directories:
 
 ```python
 with aks.root.recreate("histos.root") as f:
@@ -579,6 +618,9 @@ multiply-adds, ~1e-16 relative, invisible once stored as float.
 * User functions (`apply`) must be row-local and deterministic, and return one entry per input row.
 
 ## Not supported yet
+
+* **Per-sample branches inside `read_samples`**: a part of the graph computed and read for some samples only. Use one
+  frame per sample meanwhile (see [several samples](#several-samples)).
 
 * **String columns** (planned). `df["x"] = "DY"` makes a constant column of text (pandas semantics; expressions
   belong in `define("x", "...")`), but nothing downstream handles text yet: `hist`, `to_root` and comparisons fail

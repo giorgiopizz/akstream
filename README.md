@@ -5,8 +5,10 @@ C++ (`akstream.root`: local files, `http://` and `root://`, no ROOT and no uproo
 need are read; systematic variations (RDataFrame `Vary`) are evaluated on the rows that change: under a variation
 only the rows whose inputs actually change are recomputed, and histograms are corrected there.
 
-Documentation: [docs/api.md](docs/api.md) (the interface, with examples) and [docs/internals.md](docs/internals.md)
-(where the code is, how a run goes, the C++ extension).
+Documentation: [docs/api.md](docs/api.md) (the interface), [examples/](examples/README.md) (runnable scripts, from a
+first histogram to systematics, several samples, snapshots and ONNX models, on files they make themselves) and
+[docs/internals.md](docs/internals.md) (where the code is, how a run goes, the C++ extension). Changes:
+[CHANGELOG.md](CHANGELOG.md).
 
 ```python
 import akstream as aks
