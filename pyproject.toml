@@ -28,9 +28,9 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://gh.hhj520.top/giorgiopizz/akstream"
-Documentation = "https://gh.hhj520.top/giorgiopizz/akstream/blob/main/docs/api.md"
-Issues = "https://gh.hhj520.top/giorgiopizz/akstream/issues"
+Homepage = "https://github.com/giorgiopizz/akstream"
+Documentation = "https://github.com/giorgiopizz/akstream/blob/main/docs/api.md"
+Issues = "https://github.com/giorgiopizz/akstream/issues"
 
 [project.optional-dependencies]
 onnx = ["onnxruntime"]
